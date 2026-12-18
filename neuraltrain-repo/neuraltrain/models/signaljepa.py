@@ -79,7 +79,7 @@ def _positions_by_name() -> dict[str, list[float]]:
     """Return a case-insensitive ``{ch_name: [x, y, z]}`` map from standard_1005."""
     import mne
 
-    montage = mne.channels.make_standard_montage("standard_1005")
+    montage = mne.channels.make_standard_montage("colin27_1005")
     ch_pos = montage.get_positions()["ch_pos"]
     mapping: dict[str, list[float]] = {}
     for name, loc in ch_pos.items():

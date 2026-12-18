@@ -417,16 +417,46 @@ class TrainerConfig(ns.BaseModel):
         SLURM environment would otherwise check against ``devices``."""
         if self.float32_matmul_precision is not None:
             torch.set_float32_matmul_precision(self.float32_matmul_precision)
-        extra: dict = {}
+        extra: dict[str, tp.Any] = {}
+        plugins: list[tp.Any] = []
         if single_process:
             from lightning.fabric.plugins.environments import LightningEnvironment
 
-            extra["plugins"] = [LightningEnvironment()]
+            plugins.append(LightningEnvironment())
+        resolved_accelerator: tp.Any = (
+            self.accelerator if accelerator is None else accelerator
+        )
+        resolved_devices = self.devices if devices is None else devices
+        resolved_strategy: tp.Any = "auto" if single_process else self.strategy
+        if resolved_accelerator == "hpu":
+            try:
+                import hpu_complex  # noqa: F401
+                import hpu_ops  # noqa: F401
+            except ImportError:
+                pass
+            from lightning_habana.pytorch.accelerator import HPUAccelerator
+            from lightning_habana.pytorch.plugins import HPUPrecisionPlugin
+            from lightning_habana.pytorch.strategies import HPUParallelStrategy
+
+            resolved_accelerator = HPUAccelerator()
+            if (
+                not single_process
+                and resolved_devices > 1
+                and self.strategy in ("auto", "hpu_parallel")
+            ):
+                resolved_strategy = HPUParallelStrategy()
+            if self.precision in ("bf16-mixed", "bf16", "16-mixed"):
+                plugins.append(HPUPrecisionPlugin(precision=self.precision))
+            else:
+                extra["precision"] = self.precision
+        else:
+            extra["precision"] = self.precision
+        if plugins:
+            extra["plugins"] = plugins
         return pl.Trainer(
-            strategy="auto" if single_process else self.strategy,
-            precision=self.precision,  # type: ignore[arg-type]
-            accelerator=self.accelerator if accelerator is None else accelerator,
-            devices=self.devices if devices is None else devices,
+            strategy=resolved_strategy,
+            accelerator=resolved_accelerator,
+            devices=resolved_devices,
             num_nodes=self.num_nodes if num_nodes is None else num_nodes,
             gradient_clip_val=self.gradient_clip_val,
             limit_train_batches=self.limit_train_batches,

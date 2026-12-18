@@ -569,17 +569,42 @@ class PretrainingExperiment(BaseExperiment):
         assert self.infra.gpus_per_node is not None
         if self.infra.nodes is None:
             raise ValueError("infra.nodes needs to be specified")
-        strategy = self.strategy or ("auto" if self.infra.gpus_per_node == 1 else "fsdp")
+        strategy: tp.Any = self.strategy or (
+            "auto" if self.infra.gpus_per_node == 1 else "fsdp"
+        )
+        accelerator: tp.Any = self.accelerator
+        trainer_kwargs: dict[str, tp.Any] = {}
+        if self.accelerator == "hpu":
+            from lightning_habana.pytorch.accelerator import HPUAccelerator
+            from lightning_habana.pytorch.plugins import HPUPrecisionPlugin
+            from lightning_habana.pytorch.strategies import HPUParallelStrategy
+
+            accelerator = HPUAccelerator()
+            if self.infra.gpus_per_node > 1 and self.strategy in (
+                None,
+                "auto",
+                "hpu_parallel",
+            ):
+                strategy = HPUParallelStrategy()
+            elif self.strategy is None:
+                strategy = "auto"
+            if self.precision in ("bf16-mixed", "bf16", "16-mixed"):
+                trainer_kwargs["plugins"] = [
+                    HPUPrecisionPlugin(precision=self.precision)
+                ]
+            else:
+                trainer_kwargs["precision"] = self.precision
+        else:
+            trainer_kwargs["precision"] = self.precision
         self._trainer = pl.Trainer(
             default_root_dir=self.infra.folder,
             strategy=strategy,
-            precision=self.precision,  # type: ignore[arg-type]
             devices=self.infra.gpus_per_node,
             # ``exca.TaskInfra.nodes`` defaults to 1, so this is a no-op for every
             # single-node config; setting it lets multinode DDP build the process
             # group with the correct world size (nodes * gpus_per_node).
             num_nodes=self.infra.nodes,
-            accelerator=self.accelerator,
+            accelerator=accelerator,
             max_epochs=self.n_epochs,
             max_steps=self.max_steps,
             limit_train_batches=self.limit_train_batches,
@@ -595,6 +620,7 @@ class PretrainingExperiment(BaseExperiment):
             enable_checkpointing=self.save_checkpoints,
             accumulate_grad_batches=self.accumulate_grad_batches,
             gradient_clip_val=self.gradient_clip_val,
+            **trainer_kwargs,
         )
         return self._trainer
 

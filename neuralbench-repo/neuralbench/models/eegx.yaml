@@ -1,0 +1,37 @@
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+# All rights reserved.
+#
+# This source code is licensed under the license found in the
+# LICENSE file in the root directory of this source tree.
+
+data:
+  neuro:
+    frequency: 128.0
+    filter:
+      - 0.5
+      - 45.0
+    notch_filter:
+      - 50.0
+      - 60.0
+    baseline: null
+    scaler: StandardScaler
+    scale_factor: null
+    clamp: 15
+  channel_positions:
+    normalize: false
+    coord_frame: mni
+brain_model_config:
+  =replace=: true
+  name: EEGX
+  from_pretrained_name: braindecode/EEGX
+  return_features: true
+  pad_to_patch_size: true
+  pretrained_no_shape_kwargs: true
+downstream_model_wrapper:
+  aggregation: mean
+  lora_target_modules:
+    - qkv
+    - projection
+trainer_config:
+  accelerator: hpu
+  precision: bf16-mixed

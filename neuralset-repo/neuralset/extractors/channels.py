@@ -245,7 +245,11 @@ class _PositionOptions(pydantic.BaseModel):
         self, ta: MneTimedArray, ch_locs: np.ndarray | None = None
     ) -> dict[str, list[float]]:
         if self.layout_or_montage_name is not None:
-            montage = mne.channels.make_standard_montage(self.layout_or_montage_name)
+            montage_name = {
+                "standard_1005": "colin27_1005",
+                "standard_1020": "colin27_1020",
+            }.get(self.layout_or_montage_name, self.layout_or_montage_name)
+            montage = mne.channels.make_standard_montage(montage_name)
             trans = mne.channels.compute_native_head_t(montage)["trans"]
             if self.coord_frame == "mni":
                 trans = fsaverage_head_to_mni() @ trans

@@ -1591,7 +1591,15 @@ def with_channel_subset(dataset: ns.SegmentDataset) -> ns.SegmentDataset:
     montage = None
     name = positions.layout_or_montage_name
     try:
-        mne.channels.make_standard_montage(name)
+        resolved_name = (
+            {
+                "standard_1005": "colin27_1005",
+                "standard_1020": "colin27_1020",
+            }.get(name, name)
+            if isinstance(name, str)
+            else name
+        )
+        mne.channels.make_standard_montage(resolved_name)
     except (TypeError, ValueError):  # None or a 2D layout
         name = None
     if name is not None:

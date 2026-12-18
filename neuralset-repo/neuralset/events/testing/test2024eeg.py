@@ -33,7 +33,7 @@ class _BaseTest2024Eeg(study.Study):
         if not fname.exists():
             montage, eeg_ch_names = None, []
             if "eeg" in self.ch_types:  # 10-20 names, for layout-based extractors
-                montage = mne.channels.make_standard_montage("standard_1020")
+                montage = mne.channels.make_standard_montage("colin27_1020")
                 eeg_ch_names = montage.ch_names
             ch_names = [
                 f"electrode-{i}" if ch_type != "eeg" else eeg_ch_names[i]

@@ -1,0 +1,64 @@
+# EEG-X v2 (eegx_hybrid_v2, d8w64) pretraining config on Voyager Gaudi2 HPU
+seed: 42
+output_dir: /voyager/ceph/users/bpinto/work/eegx-v2-hpu/runs/eegx_v2_d8w64_tuab
+
+data:
+  bids_roots:
+    - /voyager/ceph/users/bpinto/restricted_bids_vault/margaret_bids/TUAB_abnormal_BIDS
+    - /voyager/ceph/users/bpinto/restricted_bids_vault/margaret_bids/TUAB_healthy_BIDS
+  # Fallback when the BIDS skeleton directories contain 0 EEG files (train split only; eval held out)
+  fallback_roots:
+    - /voyager/ceph/groups/sdp190/bpinto/shared_data/studies/Lopez2017Tuab/edf/train
+  cache_dir: /dev/shm/tuab_128hz_10s
+  rebuild_cache: false
+  sfreq: 128.0
+  min_sfreq: 100.0
+  l_freq: 0.5
+  h_freq: 45.0
+  n_times: 1280
+  clamp: 15.0
+  val_ratio: 0.1
+  batch_size: 256
+  num_workers: 4
+  preprocess_workers: 32
+
+model:
+  patch_size: 32
+  embed_dim: 64
+  n_layers: 8
+  n_heads: 8
+  hidden_dim: 256
+  decoder_layers: 4
+  drop_prob: 0.1
+  residual_scale: 1.0e-8
+  rms_norm_eps: 1.0e-6
+  mask_ratio: 0.75
+
+loss:
+  kernels: [9, 15]
+  dilations: [1, 2, 4, 8, 16]
+  groups: 8
+  n_atoms: 32
+  tau: 1.0
+  softdict_weight: 1.0
+
+optim:
+  lr: 2.4e-4
+  min_lr: 1.0e-5
+  betas: [0.9, 0.95]
+  eps: 1.0e-9
+  weight_decay: 0.01
+  warmup_epochs: 10
+
+trainer:
+  accelerator: hpu
+  precision: bf16-mixed
+  devices: 8
+  strategy: hpu_parallel
+  max_epochs: 100
+  gradient_clip_val: 5.0
+  patience: 10
+  fast_dev_run: false
+  num_sanity_val_steps: 0
+  log_every_n_steps: 20
+  enable_progress_bar: false

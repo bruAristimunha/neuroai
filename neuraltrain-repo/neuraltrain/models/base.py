@@ -10,10 +10,13 @@ import dataclasses
 import functools
 import importlib
 import inspect
+import re
 import typing as tp
 import warnings
 
 import pydantic
+import torch
+import torch.nn.functional as F
 from exca import helpers
 from torch import nn
 
@@ -207,6 +210,178 @@ class BaseBrainModelConfig(BaseModelConfig):
 RequiredBuildField = tp.Literal["ch_names", "n_times", "sfreq"]
 
 
+_LEGACY_1020_ALIASES: dict[str, str] = {
+    "t3": "t7",
+    "t4": "t8",
+    "t5": "p7",
+    "t6": "p8",
+}
+
+
+@functools.lru_cache(maxsize=1)
+def _colin27_1005_bank() -> tuple[tuple[str, ...], dict[str, int], torch.Tensor]:
+    """Load MNE's ``colin27_1005`` montage names, lookup map, and 3D MNI coords."""
+    import mne
+    from braindecode.util import resolve_montage_name
+
+    montage = mne.channels.make_standard_montage(resolve_montage_name("colin27_1005"))
+    ch_pos = montage.get_positions()["ch_pos"]
+    names = tuple(ch_pos.keys())
+    name_to_idx: dict[str, int] = {n.lower(): i for i, n in enumerate(names)}
+    for old, new in _LEGACY_1020_ALIASES.items():
+        if new in name_to_idx:
+            name_to_idx[old] = name_to_idx[new]
+    import numpy as np
+
+    coords = torch.from_numpy(
+        np.asarray([ch_pos[n][:3] for n in names], dtype=np.float32)
+    )
+    return names, name_to_idx, coords
+
+
+def _normalize_eeg_channel_name(name: str) -> str:
+    """Normalize common clinical/BIDS EEG channel names for 10-05 lookup."""
+    s = name.strip()
+    s = re.sub(r"^EEG\s+", "", s, flags=re.IGNORECASE)
+    s = re.sub(r"-(REF|LE|AR|AVG)$", "", s, flags=re.IGNORECASE)
+    return s.strip()
+
+
+def _lookup_1005_index(name: str, name_to_idx: dict[str, int]) -> int | None:
+    """Resolve *name* (or its bipolar anode) to an index in ``colin27_1005``."""
+    norm = _normalize_eeg_channel_name(name).lower()
+    if norm in name_to_idx:
+        return name_to_idx[norm]
+    if "-" in norm:
+        anode = norm.split("-", 1)[0].strip()
+        if anode in name_to_idx:
+            return name_to_idx[anode]
+    return None
+
+
+class BrainDecodeAdapter(nn.Module):
+    """Generic forward adapter for ``braindecode.models.*`` modules.
+
+    Handles:
+    * Optional right-padding along time to a multiple of ``patch_size``.
+    * Signature-based forwarding of ``pos=channel_positions`` and
+      ``return_features=True`` (unwrapping ``out["features"]``).
+    * For ``standard_1005``-bank models (e.g. ``EEGX``), maps arbitrary
+      montages onto MNE's ``colin27_1005`` bank by ``ch_names`` with a
+      nearest-3D ``channel_positions`` fallback via ``torch.cdist``.
+    """
+
+    _bank_coords: torch.Tensor | None
+
+    def __init__(
+        self,
+        model: nn.Module,
+        *,
+        return_features: bool = False,
+        pad_to_patch_size: bool = False,
+        ch_names: list[str] | None = None,
+    ) -> None:
+        super().__init__()
+        self.model = model
+        self.return_features = return_features
+        self.pad_to_patch_size = pad_to_patch_size
+
+        params = inspect.signature(model.forward).parameters
+        self._accepts_pos = "pos" in params
+        self._accepts_return_features = "return_features" in params
+
+        tokenizer = getattr(model, "tokenizer", None)
+        patch_size = getattr(model, "patch_size", None)
+        if patch_size is None and tokenizer is not None:
+            patch_size = getattr(tokenizer, "patch_size", None)
+        self._patch_size: int | None = int(patch_size) if patch_size is not None else None
+
+        self._has_1005_bank = (
+            tokenizer is not None
+            and hasattr(tokenizer, "spatial_encoding")
+            and hasattr(tokenizer, "channel_indices")
+        )
+        self._fixed_channel_indices: list[int | None] | None = None
+        if self._has_1005_bank:
+            _, name_to_idx, bank_coords = _colin27_1005_bank()
+            self.register_buffer("_bank_coords", bank_coords, persistent=False)
+            if ch_names is not None:
+                resolved = [_lookup_1005_index(n, name_to_idx) for n in ch_names]
+                self._fixed_channel_indices = resolved
+                if all(idx is not None for idx in resolved):
+                    tokenizer.channel_indices = tuple(
+                        tp.cast(list[int], resolved)
+                    )
+        else:
+            self.register_buffer("_bank_coords", None, persistent=False)
+
+    def _resolve_1005_indices(
+        self, n_chans: int, channel_positions: torch.Tensor | None
+    ) -> tuple[int, ...]:
+        assert self._bank_coords is not None
+        if (
+            self._fixed_channel_indices is not None
+            and len(self._fixed_channel_indices) == n_chans
+        ):
+            indices = list(self._fixed_channel_indices)
+        else:
+            indices = [None] * n_chans
+
+        if any(idx is None for idx in indices):
+            if (
+                channel_positions is not None
+                and channel_positions.ndim == 3
+                and channel_positions.shape[1] == n_chans
+                and channel_positions.shape[2] >= 3
+            ):
+                pos = channel_positions[0, :, :3].to(
+                    device=self._bank_coords.device, dtype=self._bank_coords.dtype
+                )
+                nearest = torch.cdist(pos, self._bank_coords).argmin(dim=-1).tolist()
+                indices = [
+                    nearest[i] if idx is None else idx for i, idx in enumerate(indices)
+                ]
+            else:
+                n_bank = int(self._bank_coords.shape[0])
+                indices = [
+                    i % n_bank if idx is None else idx for i, idx in enumerate(indices)
+                ]
+        return tuple(tp.cast(list[int], indices))
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        channel_positions: torch.Tensor | None = None,
+        **kwargs: tp.Any,
+    ) -> torch.Tensor:
+        if self.pad_to_patch_size and self._patch_size is not None:
+            n_times = x.shape[-1]
+            rem = n_times % self._patch_size
+            if n_times < self._patch_size or rem != 0:
+                pad_right = (self._patch_size - rem) % self._patch_size
+                if n_times == 0:
+                    pad_right = self._patch_size
+                x = F.pad(x, (0, pad_right))
+
+        if self._has_1005_bank:
+            resolved = self._resolve_1005_indices(x.shape[1], channel_positions)
+            if self.model.tokenizer.channel_indices != resolved:  # type: ignore[union-attr]
+                self.model.tokenizer.channel_indices = resolved  # type: ignore[union-attr]
+            if hasattr(self.model, "_n_chans") and self.model._n_chans != len(resolved):
+                self.model._n_chans = len(resolved)
+
+        fwd_kwargs: dict[str, tp.Any] = dict(kwargs)
+        if self._accepts_pos and channel_positions is not None:
+            fwd_kwargs["pos"] = channel_positions
+        if self.return_features and self._accepts_return_features:
+            fwd_kwargs["return_features"] = True
+
+        out = self.model(x, **fwd_kwargs)
+        if isinstance(out, dict) and "features" in out:
+            return out["features"]
+        return out
+
+
 # Base class for braindecode model configs (using kwargs pattern)
 class BaseBrainDecodeModel(BaseBrainModelConfig):
     """Base class for braindecode model configurations.
@@ -236,6 +411,17 @@ class BaseBrainDecodeModel(BaseBrainModelConfig):
         ``None`` loads the latest revision, which a re-upload changes without
         changing any config, hence any cache uid: pin a commit hash to make
         the weights part of the config.
+    return_features : bool
+        Wrap the model in :class:`BrainDecodeAdapter` and pass
+        ``return_features=True`` (unwrapping ``out["features"]``) when
+        supported by ``model.forward``.
+    pad_to_patch_size : bool
+        Right-pad inputs along time to a multiple of the model's
+        ``patch_size`` inside :class:`BrainDecodeAdapter`.
+    pretrained_no_shape_kwargs : bool
+        Do not forward shape kwargs (``n_chans``, ``n_times``, etc.) to
+        ``from_pretrained()``; rely on the checkpoint's saved config and
+        adapt arbitrary montages via :class:`BrainDecodeAdapter`.
     """
 
     _MODEL_CLASS: tp.ClassVar[tp.Any] = None
@@ -256,6 +442,22 @@ class BaseBrainDecodeModel(BaseBrainModelConfig):
     kwargs: dict[str, tp.Any] = {}
     from_pretrained_name: str | None = None
     from_pretrained_revision: str | None = None
+    return_features: bool = False
+    pad_to_patch_size: bool = False
+    pretrained_no_shape_kwargs: bool = False
+
+    @classmethod
+    def adapt_neuralbench_config(cls, config: tp.Any) -> list[tp.Any]:
+        """Support ``neuralbench -c <pretrained_dir>`` for Hub-style checkpoints."""
+        from pathlib import Path
+
+        ckpt = config.get("pretrained_weights_fname")
+        if ckpt is not None and (Path(str(ckpt)) / "config.json").is_file():
+            cfg = config.copy()
+            cfg["brain_model_config.from_pretrained_name"] = str(ckpt)
+            cfg["pretrained_weights_fname"] = None
+            return [cfg]
+        return [config]
 
     @classmethod
     def _ensure_model_class(cls) -> None:
@@ -318,6 +520,8 @@ class BaseBrainDecodeModel(BaseBrainModelConfig):
         ``build`` and adjust individual keys (e.g. a fixed or channel-reduced
         ``n_chans``).
         """
+        if self.from_pretrained_name is not None and self.pretrained_no_shape_kwargs:
+            return {}
         bd_kwargs: dict[str, tp.Any] = {"n_chans": n_spatial_locations}
         if self.from_pretrained_name is not None:
             if "n_times" in self.required_fields:
@@ -359,7 +563,7 @@ class BaseBrainDecodeModel(BaseBrainModelConfig):
         custom configs (LaBraM, REVE, LUNA, BENDR) override this and reuse
         :meth:`_bd_shape_kwargs` for the name mapping.
         """
-        return self._construct(
+        model = self._construct(
             **self._bd_shape_kwargs(
                 n_spatial_locations=n_spatial_locations,
                 n_temporal_samples=n_temporal_samples,
@@ -368,6 +572,19 @@ class BaseBrainDecodeModel(BaseBrainModelConfig):
                 frequency=frequency,
             )
         )
+        if (
+            self.return_features
+            or self.pad_to_patch_size
+            or self.pretrained_no_shape_kwargs
+        ):
+            ch_names = [c["ch_name"] for c in chs_info] if chs_info is not None else None
+            return BrainDecodeAdapter(
+                model,
+                return_features=self.return_features,
+                pad_to_patch_size=self.pad_to_patch_size,
+                ch_names=ch_names,
+            )
+        return model
 
 
 def _register_braindecode_models() -> None:

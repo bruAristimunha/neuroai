@@ -285,8 +285,8 @@ def _standard_ch_names() -> tuple[str, ...]:
     spends some of its channels on names it drops; putting the classic ones
     first keeps the narrower probes to names every EEG model knows.
     """
-    names = mne.channels.make_standard_montage("standard_1005").ch_names
-    classic = set(mne.channels.make_standard_montage("standard_1020").ch_names)
+    names = mne.channels.make_standard_montage("colin27_1005").ch_names
+    classic = set(mne.channels.make_standard_montage("colin27_1020").ch_names)
     return tuple(sorted(names, key=lambda name: name not in classic))
 
 

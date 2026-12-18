@@ -233,9 +233,22 @@ class BrainModule(pl.LightningModule):
         # Updated here, logged per epoch (a log call moves a Metric's whole state);
         # detached, or list states (AUROC's) keep every step's autograd graph.
         metric_pred = metric_pred.detach()
+        on_hpu = metric_pred.device.type == "hpu"
+        if on_hpu:
+            metric_pred = metric_pred.float().cpu()
+            metric_true = metric_true.cpu()
+            if isinstance(metric_groups, dict):
+                metric_groups = {
+                    k: v.cpu() if torch.is_tensor(v) else v
+                    for k, v in metric_groups.items()
+                }
+            elif torch.is_tensor(metric_groups):
+                metric_groups = metric_groups.cpu()
         for metric_name, metric in self.metrics.items():
             assert isinstance(metric, Metric)
             if metric_name.startswith(f"{step_name}/") and metric_true.numel():
+                if on_hpu and metric.device.type != "cpu":
+                    metric.cpu()
                 if isinstance(metric, _GROUPED_METRICS):
                     metric.update(metric_pred, metric_true, metric_groups)
                 else:
@@ -256,6 +269,10 @@ class BrainModule(pl.LightningModule):
                 values = {f"{metric_name}/{k}": v for k, v in metric.compute().items()}
                 sync_dist = self.trainer.world_size > 1
                 self.log_dict(values, prog_bar=True, sync_dist=sync_dist)
+                metric.reset()
+            elif self.device.type == "hpu" and metric.device.type == "cpu":
+                val = metric.compute()
+                self.log(metric_name, val, prog_bar=True)
                 metric.reset()
             else:
                 self.log(metric_name, metric, prog_bar=True)
