@@ -281,6 +281,12 @@ class _BraindecodeFeaturesWrapper(nn.Module):
         self.feature_key = feature_key
         self.forward_method = forward_method
         self.extract_features = extract_features
+        target_fn = getattr(model, forward_method)
+        params = inspect.signature(target_fn).parameters
+        self._accepts_var_kwargs = any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+        )
+        self._accepted_kwargs = frozenset(params.keys())
 
     def __getattr__(self, name: str) -> tp.Any:
         try:
@@ -297,6 +303,8 @@ class _BraindecodeFeaturesWrapper(nn.Module):
         return {k: f"model.{v}" for k, v in inner.items()}
 
     def forward(self, x: torch.Tensor, *args: tp.Any, **kwargs: tp.Any) -> tp.Any:
+        if not self._accepts_var_kwargs and kwargs:
+            kwargs = {k: v for k, v in kwargs.items() if k in self._accepted_kwargs}
         if self.forward_method != "forward":
             out = getattr(self.model, self.forward_method)(x, *args, **kwargs)
         elif self.extract_features:
