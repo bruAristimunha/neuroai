@@ -420,3 +420,62 @@ def test_model_summary_preserves_mha_fastpath(
     )
     assert model_summary.total_params > 0
     assert torch.backends.mha.get_fastpath_enabled() == fastpath
+
+
+def test_build_brain_model_populates_ch_locs_and_calls_set_prototypes(
+    build_data: Callable[..., Data],
+) -> None:
+    recorded: dict[str, tp.Any] = {}
+
+    class _ProtoModel(nn.Module):
+        def __init__(self, n_outputs: int) -> None:
+            super().__init__()
+            self.linear = nn.Linear(1, n_outputs)
+            self.proto_shapes: tuple[tuple[int, ...], tuple[int, ...]] | None = None
+
+        def set_prototypes(self, x: torch.Tensor, y: torch.Tensor) -> None:
+            self.proto_shapes = (tuple(x.shape), tuple(y.shape))
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.linear(x.mean(dim=(1, 2), keepdim=False).unsqueeze(-1))
+
+    class _ProtoConfig(BaseBrainModelConfig):
+        def build(
+            self,
+            n_spatial_locations: int,
+            n_outputs: int | None = None,
+            chs_info: list[dict[str, tp.Any]] | None = None,
+        ) -> nn.Module:
+            recorded["chs_info"] = chs_info
+            return _ProtoModel(n_outputs or 2)
+
+    loaders = build_data(seed=0).prepare()
+    model, _, _, _ = build_brain_model(
+        brain_model_config=_ProtoConfig(),
+        downstream_model_wrapper=None,
+        pretrained_weights_fname=None,
+        train_loader=loaders["train"],
+        val_loader=loaders["val"],
+    )
+    assert recorded["chs_info"] is not None
+    assert all("ch_name" in ch for ch in recorded["chs_info"])
+    # Default ChannelPositions normalizes to [0, 1], so loc must NOT be populated
+    assert all("loc" not in ch for ch in recorded["chs_info"])
+    assert tp.cast(_ProtoModel, model).proto_shapes is not None
+    x_shape, y_shape = tp.cast(_ProtoModel, model).proto_shapes  # type: ignore[misc]
+    assert x_shape[0] == len(loaders["train"].dataset) == y_shape[0]
+
+    # Unnormalized head-frame meters (normalize=None, factor=1.0) DO populate 12-elem loc
+    recorded.clear()
+    metric_loaders = build_data(
+        seed=0,
+        channel_positions={"n_spatial_dims": 3, "normalize": None, "factor": 1.0},
+    ).prepare()
+    build_brain_model(
+        brain_model_config=_ProtoConfig(),
+        downstream_model_wrapper=None,
+        pretrained_weights_fname=None,
+        train_loader=metric_loaders["train"],
+        val_loader=metric_loaders["val"],
+    )
+    assert any("loc" in ch and len(ch["loc"]) == 12 for ch in recorded["chs_info"])

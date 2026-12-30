@@ -26,7 +26,7 @@ from neuraltrain.models.base import (
     BaseModelConfig,
     BrainModelBuildContext,
 )
-from neuraltrain.models.common import ChannelMerger, SubjectLayers
+from neuraltrain.models.common import INVALID_POS_VALUE, ChannelMerger, SubjectLayers
 from neuraltrain.utils import StandardScaler
 
 from . import data
@@ -423,6 +423,44 @@ def build_brain_model(
         and downstream_model_wrapper.probe_config is not None
         else n_outputs
     )
+    # Extract per-channel 3D head-frame coordinates (in meters) ONLY when
+    # ChannelPositions is unnormalized (normalize=None, factor=1.0, head frame)
+    # so coordinate-aware braindecode models never receive [0, 1] min-max
+    # rescaled coordinates in ``ctx.chs_info[i]["loc"]``.
+    ch_locs: tuple[tuple[float, ...], ...] | None = None
+    pos_extractor = getattr(train_loader.dataset, "extractors", {}).get(
+        "channel_positions"
+    )
+    has_metric_head_positions = (
+        pos_extractor is not None
+        and getattr(pos_extractor, "normalize", "min_max") is None
+        and getattr(pos_extractor, "factor", 1.0) == 1.0
+        and getattr(pos_extractor, "coord_frame", "head") == "head"
+    )
+    if (
+        ch_names is not None
+        and has_metric_head_positions
+        and "channel_positions" in batch.data
+    ):
+        raw_pos = batch.data["channel_positions"]
+        if (
+            isinstance(raw_pos, torch.Tensor)
+            and raw_pos.ndim == 3
+            and raw_pos.shape[1] == len(ch_names)
+            and raw_pos.shape[2] >= 3
+        ):
+            pos0 = raw_pos[0, :, :3].detach().cpu()
+            rows: list[tuple[float, ...]] = []
+            has_valid = False
+            for row in pos0.tolist():
+                if all(math.isfinite(v) and v != INVALID_POS_VALUE for v in row):
+                    rows.append((float(row[0]), float(row[1]), float(row[2])))
+                    has_valid = True
+                else:
+                    rows.append((float("nan"), float("nan"), float("nan")))
+            if has_valid:
+                ch_locs = tuple(rows)
+
     ctx: BrainModelBuildContext
     if isinstance(brain_model_config, BaseFitOnceModelConfig):
         ctx = FitOnceBuildContext(
@@ -431,6 +469,7 @@ def build_brain_model(
             n_outputs=resolved_n_outputs,
             frequency=frequency,
             ch_names=ch_names,
+            ch_locs=ch_locs,
             mesh=mesh,
             target_bins=target_bins,
             ctc_blank_idx=ctc_blank_idx,
@@ -446,11 +485,24 @@ def build_brain_model(
             n_outputs=resolved_n_outputs,
             frequency=frequency,
             ch_names=ch_names,
+            ch_locs=ch_locs,
             mesh=mesh,
             target_bins=target_bins,
             ctc_blank_idx=ctc_blank_idx,
         )
     brain_model = brain_model_config.build_from_context(ctx)
+
+    # Models such as braindecode's ERPXTTN require initializing class prototypes
+    # from the training split prior to gradient optimization (strictly train_loader
+    # only, never val/test, to avoid any leakage).
+    if callable(getattr(brain_model, "set_prototypes", None)):
+        X_proto, y_proto = get_neuro_and_targets_from_dataset(train_loader.dataset)  # type: ignore[arg-type]
+        brain_model.set_prototypes(X_proto, y_proto)
+        LOGGER.info(
+            "%s: initialized prototypes from %d training trials.",
+            type(brain_model).__name__,
+            len(X_proto),
+        )
 
     # 2) Initialize lazy layers
     dummy_batch, input_name = build_dummy_batch(

@@ -2686,6 +2686,26 @@ def test_paired_fnirs_puts_each_pair_hbo_before_its_hbr() -> None:
     assert ta.ch_names == [f"S{s}_D{d} {c}" for s, d in pairs for c in ("hbo", "hbr")]
 
 
+def test_paired_fnirs_stacked_layout_groups_hbo_then_hbr() -> None:
+    pairs = [(1, 1), (1, 2), (2, 1)]
+    raw = _fnirs_raw(pairs)
+    extractor = ns.extractors.PairedFnirsExtractor(
+        compute_optical_density=True,
+        compute_heamo_response=True,
+        scaler="StandardScaler",
+        channel_layout="stacked",
+    )
+
+    event = SimpleNamespace(frequency=10.0)
+    ta = extractor._preprocess_raw(raw, event)  # type: ignore[arg-type]
+
+    assert ta.ch_names == [f"S{s}_D{d} {c}" for c in ("hbo", "hbr") for s, d in pairs]
+    assert ta.ch_types == ["hbo"] * len(pairs) + ["hbr"] * len(pairs)
+    assert ta.header["ch_locs"].shape[0] == 2 * len(pairs)
+    assert ta.header["scaler_center"].shape == (2 * len(pairs),)
+    assert np.isfinite(np.asarray(ta.data)).all()
+
+
 def test_paired_fnirs_max_pairs_are_drawn_within_the_distance_band() -> None:
     # separations: (1, 1) 42 mm, (1, 2) and (2, 1) 67 mm, (2, 2) 85 mm, (3, 1) 95 mm
     raw = _fnirs_raw([(1, 1), (1, 2), (2, 1), (2, 2), (3, 1)])
