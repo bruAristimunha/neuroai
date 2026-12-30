@@ -22,6 +22,7 @@ Only what users notice: breaking changes (with what to change), notable features
 - `--cv {cross_subject,cross_session,within_session}` (`run_benchmark(cv=...)`) evaluates on the folds of MOABB's cross-subject, cross-session or within-session splitters instead of the task's split, as `CrossValidationSplit` presets: the folds are counted on each dataset's events when the configs are built, each runs once on the first grid seed, results carry a `fold` column and tables report the spread across folds (#356).
 - `--experiments-per-job N` (or `all`) packs pending experiments into `ceil(n / N)` scheduler jobs, one sweep per resource request; each experiment still caches on its own (#360).
 - `--optuna N [--optuna-batch K]` (`run_benchmark(optuna_trials=...)`) tunes each task/model/dataset with `N` Optuna TPE trials over `defaults/search_space.yaml` (a task's `search_space.yaml` overrides keys), run and cached as ordinary experiments, ranked on the validation monitor and pruned early through optuna-integration's `PyTorchLightningPruningCallback`; studies are journal files under `<SAVE_DIR>/optuna` and resume on re-run. `optuna` is a new optional extra. Experiment results carry the best validation score under the `trainer_config.monitor` key (#357).
+- Seven classical fNIRS hemodynamic baselines (`mean_slope_lda`, `statistical_rbf_svm`, `hrf_glm_lr`, `hemodynamic_knn`, `hemodynamic_rf`, `hemodynamic_gbdt`, `hemodynamic_nb`), four additional braindecode fNIRS classic models (`fnirsstatnet`, `fnirslstm`, `fnirsmlp`, `fnirsgcn`), and the `Bak2019Open` dataset variant of `fnirs motor_execution` (#346).
 
 ### neuralfetch
 
@@ -29,6 +30,7 @@ Only what users notice: breaking changes (with what to change), notable features
 - MOABB studies return a copy of their cached recording: preprocessing one in place altered the later reads of the same process (#363).
 - `Alvarez2022Haaglanden` reads its recordings from where they download, `download/hmc-sleep-staging/1.1/recordings/`: move a copy kept in `download/recordings/` (#363).
 - `Grootswagers2022Human` (THINGS-EEG1) and its sample download NEMAR on003825, which ships the THINGS images (~50 GB, no OSF password). The test split comes from the events' `isteststim` column, so `PredefinedSplit` no longer fails for want of a `test_images.csv` that no release ships. The broken `shared_filepath` column is gone; cached timelines are rebuilt (#314).
+- `Bak2019Open` loads NEMAR nm000891, unilateral finger- and foot-tapping fNIRS (30 subjects, 75 trials each, HbO/HbR at 13.33 Hz), from `sub-*/nirs/` or `sub-*/ses-*/nirs/` (#346).
 
 ## [0.5.0] - 2026-12-09
 
