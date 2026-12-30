@@ -9,24 +9,20 @@ Only what users notice: breaking changes (with what to change), notable features
 - **Breaking:** Samples are half-open bins `[start + k/f, start + (k+1)/f)` filled by midpoint: outputs can move by one sample at window edges (#470, 473).
 - Audio features are resampled with torchaudio (less memory at drift-corrected rates); their caches are recomputed (#499).
 
-### neuralfetch
-
-- MOABB studies return a copy of their cached recording: preprocessing one in place altered the later reads of the same process (#363).
-- `Alvarez2022Haaglanden` reads its recordings from where they download, `download/hmc-sleep-staging/1.1/recordings/`: move a copy kept in `download/recordings/` (#363).
-
-### neuralfetch
-
-- `Grootswagers2022Human` (THINGS-EEG1) and its sample download NEMAR on003825, which ships the THINGS images (~50 GB, no OSF password). The test split comes from the events' `isteststim` column, so `PredefinedSplit` no longer fails for want of a `test_images.csv` that no release ships. The broken `shared_filepath` column is gone; cached timelines are rebuilt (#314).
-
 ### neuralbench
 
-- AXON, an EEG foundation model (`-m axon`, `neuraltrain.models.axon.NtAxon`); `-m all` doesn't include it (#491).
 - **Breaking:** Frozen probes run the backbone in eval mode (no dropout, fixed BatchNorm statistics): every frozen-probe score changes, but not the experiment uids, so rerun cached ones with `--force` (#364).
 - **Breaking:** BENDR reads microvolts, the unit of its relative-amplitude channel, which was constant: its scores are not comparable with earlier runs (#364).
+- AXON, an EEG foundation model (`-m axon`, `neuraltrain.models.axon.NtAxon`); `-m all` doesn't include it (#491).
+- With `CLUSTER: null`, `run_benchmark` and the CLI raise once every experiment has run if any of them failed, listing their run folders, instead of exiting 0 (#365).
+- The `dummy` baseline runs on dense targets (`emg pose`), and `--debug` on `p3 hoffmann2008` and `motor_imagery zhou2016` / `wei2022a` (#365).
 
 ### neuralfetch
 
 - `Bel2026PetitListen`: audio and stimulus events follow the MEG clock (they drifted by up to 1.7 s); cached events are recomputed (#498).
+- MOABB studies return a copy of their cached recording: preprocessing one in place altered the later reads of the same process (#363).
+- `Alvarez2022Haaglanden` reads its recordings from where they download, `download/hmc-sleep-staging/1.1/recordings/`: move a copy kept in `download/recordings/` (#363).
+- `Grootswagers2022Human` (THINGS-EEG1) and its sample download NEMAR on003825, which ships the THINGS images (~50 GB, no OSF password). The test split comes from the events' `isteststim` column, so `PredefinedSplit` no longer fails for want of a `test_images.csv` that no release ships. The broken `shared_filepath` column is gone; cached timelines are rebuilt (#314).
 
 ## [0.5.0] - 2026-12-09
 
