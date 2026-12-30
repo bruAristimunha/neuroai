@@ -654,7 +654,11 @@ def _register_braindecode_models() -> None:
         from braindecode.models import __all__ as bd_models
 
     for name in bd_models:
-        obj = getattr(braindecode.models, name, None)
+        try:
+            obj = getattr(braindecode.models, name, None)
+        except Exception as exc:
+            warnings.warn(f"Skipping braindecode model {name!r}: {exc}", stacklevel=2)
+            continue
         if not (isinstance(obj, type) and issubclass(obj, nn.Module)):
             continue
         cls: type[BaseBrainDecodeModel] = pydantic.create_model(  # type: ignore[assignment]
