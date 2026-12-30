@@ -14,6 +14,10 @@ Only what users notice: breaking changes (with what to change), notable features
 - MOABB studies return a copy of their cached recording: preprocessing one in place altered the later reads of the same process (#363).
 - `Alvarez2022Haaglanden` reads its recordings from where they download, `download/hmc-sleep-staging/1.1/recordings/`: move a copy kept in `download/recordings/` (#363).
 
+### neuralfetch
+
+- `Grootswagers2022Human` (THINGS-EEG1) and its sample download NEMAR on003825, which ships the THINGS images (~50 GB, no OSF password). The test split comes from the events' `isteststim` column, so `PredefinedSplit` no longer fails for want of a `test_images.csv` that no release ships. The broken `shared_filepath` column is gone; cached timelines are rebuilt (#314).
+
 ### neuralbench
 
 - AXON, an EEG foundation model (`-m axon`, `neuraltrain.models.axon.NtAxon`); `-m all` doesn't include it (#491).
