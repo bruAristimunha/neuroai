@@ -1,0 +1,32 @@
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+# All rights reserved.
+#
+# This source code is licensed under the license found in the
+# LICENSE file in the root directory of this source tree.
+
+data:
+  neuro:
+    frequency: 200.0
+    filter:
+      - 0.5
+      - 75.0
+    notch_filter:
+      - 50.0
+      - 60.0
+    baseline: null
+    scaler: StandardScaler
+    clamp: 15.0
+brain_model_config:
+  =replace=: true
+  name: PhysioWave
+  from_pretrained_converter: physiowave
+  from_pretrained_name: ForeverBlue/physiowave-t
+  # Safe defaults when dataset channel counts are not multiples of 4
+  kwargs:
+    gate_heads: 1
+    scale_heads: 2
+downstream_model_wrapper:
+  aggregation: mean
+  lora_target_modules:
+    - qkv
+    - proj

@@ -18,7 +18,7 @@ from neuralset.events import study
 
 
 @pytest.mark.parametrize(
-    "name", ["BidsEeg", "BidsFmri", "BidsFnirs", "BidsIeeg", "BidsMeg"]
+    "name", ["BidsEeg", "BidsEmg", "BidsFmri", "BidsFnirs", "BidsIeeg", "BidsMeg"]
 )
 def test_public_bids_base(name: str, tmp_path: Path) -> None:
     cls = getattr(bids, name)
@@ -37,6 +37,7 @@ def test_public_bids_base(name: str, tmp_path: Path) -> None:
 def test_bids_public_namespace() -> None:
     assert bids.__all__ == [
         "BidsEeg",
+        "BidsEmg",
         "BidsExporter",
         "BidsFmri",
         "BidsFnirs",

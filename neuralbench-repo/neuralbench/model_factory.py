@@ -36,7 +36,8 @@ from .baselines import (
     FitOnceBuildContext,
 )
 from .modules import DownstreamWrapper
-from .transforms import ChannelSubsetDataset
+from .pl_module import _unwrap_model
+from .transforms import ChannelSubsetDataset, CspProjectedModel, CspSpatialProjection
 from .utils import (
     get_neuro_and_targets_from_dataset,
     get_targets_from_dataset,
@@ -80,34 +81,85 @@ def build_dummy_batch(
     batch: tp.Any,
     downstream_model_wrapper: DownstreamWrapper | None,
     ch_names: list[str] | None = None,
+    pos_scale: float = 1.0,
+    mni_coord_scale: float = 1000.0,
 ) -> tuple[dict[str, tp.Any], str]:
     """Build a single-sample dummy batch from *batch* for lazy-layer init and model summary.
 
     Returns the dummy batch dict and the name of the primary input parameter.
     """
-    forward_sig = inspect.signature(brain_model.forward)
-    input_name = list(forward_sig.parameters.keys())[0]
+    sig_model = _unwrap_model(brain_model)
+    forward_sig = inspect.signature(sig_model.forward)
+    params = forward_sig.parameters
+    if type(brain_model).__name__ == "_BraindecodeFeaturesWrapper":
+        input_name = "x"
+    else:
+        input_name = list(params.keys())[0]
     dummy_batch: dict[str, tp.Any] = {
         input_name: batch.data["neuro"][:1].to("cpu"),
     }
-    if "subject_ids" in forward_sig.parameters:
+    if "subject_ids" in params:
         dummy_batch["subject_ids"] = batch.data["subject_id"][:1].to("cpu")
-    if "session_ids" in forward_sig.parameters and "session_id" in batch.data:
+    if "subject_index" in params and "subject_id" in batch.data:
+        dummy_batch["subject_index"] = batch.data["subject_id"][:1].to("cpu")
+    if "session_ids" in params and "session_id" in batch.data:
         dummy_batch["session_ids"] = batch.data["session_id"][:1].to("cpu")
-    if (
-        "channel_positions" in forward_sig.parameters
-        and "channel_positions" in batch.data
-    ):
+    if "task_ids" in params and "task_ids" in batch.data:
+        dummy_batch["task_ids"] = batch.data["task_ids"][:1].to("cpu")
+    if "channel_positions" in params and "channel_positions" in batch.data:
         dummy_batch["channel_positions"] = batch.data["channel_positions"][:1].to("cpu")
-    if ch_names is not None and "ch_names" in forward_sig.parameters:
+    if "channel_positions" in batch.data:
+        for alias in ("coords", "pos"):
+            if alias in params:
+                dummy_batch[alias] = batch.data["channel_positions"][:1].to("cpu")
+        if "mni_coords" in params:
+            scale = float(pos_scale) if pos_scale else 1.0
+            dummy_batch["mni_coords"] = (
+                batch.data["channel_positions"][:1].to("cpu") / scale
+            ) * float(mni_coord_scale)
+    if "ch_mask" in params:
+        ch_mask = batch.data.get("neuro.ch_mask", batch.data.get("ch_mask"))
+        if ch_mask is not None:
+            dummy_batch["ch_mask"] = ch_mask[:1].to("cpu")
+        elif params["ch_mask"].default is inspect.Parameter.empty:
+            n_ch = int(dummy_batch[input_name].shape[1])
+            dummy_batch["ch_mask"] = torch.ones((1, n_ch), dtype=torch.bool)
+    if "mask" in params:
+        mask = batch.data.get("neuro.mask", batch.data.get("mask"))
+        if mask is not None:
+            dummy_batch["mask"] = mask[:1].to("cpu")
+    for length_key in ("lengths", "seq_lengths"):
+        if length_key in params:
+            lengths = batch.data.get("neuro.lengths", batch.data.get("lengths"))
+            if lengths is not None:
+                dummy_batch[length_key] = lengths[:1].to("cpu")
+    if "process_id" in params:
+        if "process_id" in batch.data:
+            dummy_batch["process_id"] = batch.data["process_id"][:1].to("cpu")
+        elif params["process_id"].default is inspect.Parameter.empty:
+            dummy_batch["process_id"] = 0
+    if ch_names is not None and "ch_names" in params:
         dummy_batch["ch_names"] = ch_names
+    extra = data.batch_extra_neuro(batch.data)
+    for mod_name, mod_tensor in extra.items():
+        if mod_name in params:
+            dummy_batch[mod_name] = mod_tensor[:1].to("cpu")
+        elif (
+            type(brain_model).__name__ == "_BraindecodeFeaturesWrapper"
+            and getattr(brain_model, "forward_method", None) == "forward_modalities"
+        ):
+            fm = getattr(sig_model, "forward_modalities", None)
+            if callable(fm):
+                fm_params = inspect.signature(fm).parameters
+                if mod_name in fm_params:
+                    dummy_batch[mod_name] = mod_tensor[:1].to("cpu")
     adapter = (
         downstream_model_wrapper.channel_adapter_config
         if downstream_model_wrapper is not None
         else None
     )
     for name in data.CHANNEL_FEATURES:
-        param = forward_sig.parameters.get(name)
+        param = params.get(name)
         if param is None:
             continue
         if name not in batch.data:
@@ -124,7 +176,7 @@ def build_dummy_batch(
                 f"unset data.{name} or the adapter"
             )
         dummy_batch[name] = batch.data[name][:1].to("cpu")
-    param = forward_sig.parameters.get("sample_times")
+    param = params.get("sample_times")
     if param is not None:
         if "sample_times" in batch.data:
             dummy_batch["sample_times"] = batch.data["sample_times"][:1].to("cpu")
@@ -237,6 +289,151 @@ def _model_summary(model: torch.nn.Module, dummy_batch: dict[str, tp.Any]) -> tp
             encoder.use_nested_tensor = use_nested_tensor
 
 
+def _unaugmented_dataset(dataset: ns.SegmentDataset) -> ns.SegmentDataset:
+    clean_ds = copy(dataset)
+    clean_ds.extractors = {
+        name: data._without_augmentations(ext)
+        for name, ext in clean_ds.extractors.items()
+    }
+    clean_ds.joint_batch_transforms = ()
+    return clean_ds
+
+
+def _load_unaugmented_neuro_targets(
+    dataset: ns.SegmentDataset,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    return get_neuro_and_targets_from_dataset(_unaugmented_dataset(dataset))
+
+
+def _fit_mean_std_buffers(
+    feat_fn: tp.Callable[[torch.Tensor], torch.Tensor],
+    mean_buf: torch.Tensor,
+    std_buf: torch.Tensor,
+    train_loader: DataLoader,
+) -> None:
+    """Stream unaugmented training batches through *feat_fn* to populate *mean_buf*/*std_buf*."""
+    dataset = train_loader.dataset
+    if isinstance(dataset, ns.SegmentDataset):
+        clean = _unaugmented_dataset(dataset)
+        clean.extractors = {"neuro": clean.extractors["neuro"]}
+        stream_loader = clean.build_dataloader(
+            batch_size=train_loader.batch_size,
+            num_workers=train_loader.num_workers,
+            shuffle=False,
+        )
+    else:
+        stream_loader = train_loader
+
+    mean_buf.zero_()
+    std_buf.fill_(1.0)
+    target_shape = tuple(mean_buf.shape)
+    total_sum: torch.Tensor | None = None
+    total_sq: torch.Tensor | None = None
+    total_count = 0
+    reduce_dims: tuple[int, ...] | None = None
+
+    with torch.no_grad():
+        for batch in stream_loader:
+            feats = feat_fn(batch.data["neuro"]).double()
+            if reduce_dims is None:
+                if feats.shape[1:] == target_shape:
+                    reduce_dims = (0,)
+                elif len(target_shape) == feats.ndim:
+                    reduce_dims = tuple(
+                        i for i in range(feats.ndim) if i == 0 or target_shape[i] == 1
+                    )
+                elif len(target_shape) == 1:
+                    keep = next(
+                        (
+                            i
+                            for i in range(1, feats.ndim)
+                            if feats.shape[i] == target_shape[0]
+                        ),
+                        None,
+                    )
+                    reduce_dims = tuple(i for i in range(feats.ndim) if i != keep)
+                else:
+                    reduce_dims = (0,)
+            batch_sum = feats.sum(
+                dim=reduce_dims, keepdim=len(target_shape) == feats.ndim
+            )
+            batch_sq = (feats**2).sum(
+                dim=reduce_dims, keepdim=len(target_shape) == feats.ndim
+            )
+            n_elems = 1
+            for d in reduce_dims:
+                n_elems *= feats.shape[d]
+            total_count += n_elems
+            if total_sum is None:
+                total_sum = batch_sum
+                total_sq = batch_sq
+            else:
+                assert total_sq is not None
+                total_sum = total_sum + batch_sum
+                total_sq = total_sq + batch_sq
+
+    if total_sum is not None and total_sq is not None and total_count > 0:
+        mean = total_sum / total_count
+        var = (total_sq / total_count) - mean**2
+        std = torch.sqrt(torch.clamp(var, min=0.0)).clamp(min=1e-6)
+        mean_buf.copy_(mean.reshape(target_shape).to(mean_buf.dtype))
+        std_buf.copy_(std.reshape(target_shape).to(std_buf.dtype))
+
+
+def _calibrate_spectral_buffers(
+    raw_model: torch.nn.Module, train_loader: DataLoader
+) -> None:
+    """Populate train-fold-only spectral/feature normalization buffers on *raw_model*."""
+    was_training = raw_model.training
+    raw_model.eval()
+    try:
+        log_spec = getattr(raw_model, "log_spectrogram", None)
+        if (
+            callable(log_spec)
+            and isinstance(getattr(log_spec, "mean", None), torch.Tensor)
+            and isinstance(getattr(log_spec, "std", None), torch.Tensor)
+        ):
+            _fit_mean_std_buffers(log_spec, log_spec.mean, log_spec.std, train_loader)
+            LOGGER.info(
+                "%s: calibrated log_spectrogram mean/std from training split.",
+                type(raw_model).__name__,
+            )
+
+        for mean_name, std_name, fn_names in (
+            (
+                "spectral_mean",
+                "spectral_std",
+                ("compute_spectrogram", "extract_spectral_features", "spectrogram"),
+            ),
+            (
+                "feature_mean",
+                "feature_std",
+                ("extract_features", "compute_features"),
+            ),
+        ):
+            mean_buf = getattr(raw_model, mean_name, None)
+            std_buf = getattr(raw_model, std_name, None)
+            if isinstance(mean_buf, torch.Tensor) and isinstance(std_buf, torch.Tensor):
+                feat_fn = next(
+                    (
+                        getattr(raw_model, name)
+                        for name in fn_names
+                        if callable(getattr(raw_model, name, None))
+                    ),
+                    None,
+                )
+                if feat_fn is not None:
+                    _fit_mean_std_buffers(feat_fn, mean_buf, std_buf, train_loader)
+                    LOGGER.info(
+                        "%s: calibrated %s/%s from training split.",
+                        type(raw_model).__name__,
+                        mean_name,
+                        std_name,
+                    )
+    finally:
+        raw_model.train(was_training)
+
+
 def build_brain_model(
     *,
     brain_model_config: BaseModelConfig,
@@ -248,6 +445,7 @@ def build_brain_model(
     loss: BaseLoss | None = None,
     target_scaler: StandardScaler | None = None,
     output_per_time_step: bool = False,
+    csp_projection: CspSpatialProjection | None = None,
 ) -> tuple[torch.nn.Module, int, int, list[str] | None]:
     """Build, initialize (lazy layers, pretrained weights), optionally wrap, and
     summarize a brain model.
@@ -329,6 +527,18 @@ def build_brain_model(
 
     dataset_ch_names = ch_names  # the adapter's input, for its name-matched init
     n_dataset_channels = int(n_spatial_locations)  # the widest recording's
+    csp_layer: torch.nn.Conv1d | None = None
+    if csp_projection is not None:
+        X_csp, y_csp = _load_unaugmented_neuro_targets(train_loader.dataset)  # type: ignore[arg-type]
+        csp_layer = csp_projection.fit_layer(X_csp, y_csp)
+        n_spatial_locations = csp_projection.n_components
+        ch_names = None
+        LOGGER.info(
+            "CspSpatialProjection: fitted (%d -> %d) on %d training trials.",
+            n_dataset_channels,
+            n_spatial_locations,
+            len(X_csp),
+        )
     # an adapter sets the width the model sees, of channels without names
     if downstream_model_wrapper is not None:
         adapter_target = downstream_model_wrapper.n_adapter_target_channels
@@ -431,6 +641,12 @@ def build_brain_model(
     pos_extractor = getattr(train_loader.dataset, "extractors", {}).get(
         "channel_positions"
     )
+    pos_scale = (
+        float(getattr(pos_extractor, "factor", 1.0) or 1.0)
+        if pos_extractor is not None
+        and getattr(pos_extractor, "normalize", "min_max") is None
+        else 1.0
+    )
     has_metric_head_positions = (
         pos_extractor is not None
         and getattr(pos_extractor, "normalize", "min_max") is None
@@ -438,7 +654,8 @@ def build_brain_model(
         and getattr(pos_extractor, "coord_frame", "head") == "head"
     )
     if (
-        ch_names is not None
+        csp_layer is None
+        and ch_names is not None
         and has_metric_head_positions
         and "channel_positions" in batch.data
     ):
@@ -491,22 +708,57 @@ def build_brain_model(
             ctc_blank_idx=ctc_blank_idx,
         )
     brain_model = brain_model_config.build_from_context(ctx)
+    if csp_layer is not None:
+        brain_model = CspProjectedModel(csp_layer, brain_model)
 
-    # Models such as braindecode's ERPXTTN require initializing class prototypes
-    # from the training split prior to gradient optimization (strictly train_loader
-    # only, never val/test, to avoid any leakage).
-    if callable(getattr(brain_model, "set_prototypes", None)):
-        X_proto, y_proto = get_neuro_and_targets_from_dataset(train_loader.dataset)  # type: ignore[arg-type]
-        brain_model.set_prototypes(X_proto, y_proto)
+    # Train-fold-only calibration hooks (strictly train_loader, never val/test).
+    raw_model = _unwrap_model(brain_model)
+    set_prototypes_fn = getattr(raw_model, "set_prototypes", None)
+    if callable(set_prototypes_fn):
+        X_proto, y_proto = _load_unaugmented_neuro_targets(train_loader.dataset)  # type: ignore[arg-type]
+        n_proto_classes: int | None = None
+        if y_proto.ndim == 2:
+            if y_proto.shape[1] == 1:
+                y_proto = y_proto.squeeze(-1)
+            else:
+                n_proto_classes = y_proto.shape[1]
+                y_proto = y_proto.argmax(dim=-1)
+        elif y_proto.ndim == 1 and y_proto.numel() > 0:
+            n_proto_classes = int(y_proto.max().item()) + 1
+        if type(raw_model).__name__ == "ERPXTTN" and (n_proto_classes or 0) > 2:
+            LOGGER.warning(
+                "Skipping ERPXTTN.set_prototypes for %d > 2 classes.",
+                n_proto_classes,
+            )
+        else:
+            set_prototypes_fn(X_proto, y_proto)
+            LOGGER.info(
+                "%s: initialized prototypes from %d training trials.",
+                type(raw_model).__name__,
+                len(X_proto),
+            )
+
+    fit_templates_fn = getattr(raw_model, "fit_templates", None)
+    if callable(fit_templates_fn):
+        X_tpl, y_tpl = _load_unaugmented_neuro_targets(train_loader.dataset)  # type: ignore[arg-type]
+        if y_tpl.ndim == 2:
+            y_tpl = y_tpl.squeeze(-1) if y_tpl.shape[1] == 1 else y_tpl.argmax(dim=-1)
+        fit_templates_fn(X_tpl, y_tpl)
         LOGGER.info(
-            "%s: initialized prototypes from %d training trials.",
-            type(brain_model).__name__,
-            len(X_proto),
+            "%s: fitted templates from %d training trials.",
+            type(raw_model).__name__,
+            len(X_tpl),
         )
+
+    _calibrate_spectral_buffers(raw_model, train_loader)
 
     # 2) Initialize lazy layers
     dummy_batch, input_name = build_dummy_batch(
-        brain_model, batch, downstream_model_wrapper, ch_names
+        brain_model,
+        batch,
+        downstream_model_wrapper,
+        ch_names,
+        pos_scale=pos_scale,
     )
     if downstream_model_wrapper is not None and isinstance(
         downstream_model_wrapper.channel_adapter_config, SubjectLayers

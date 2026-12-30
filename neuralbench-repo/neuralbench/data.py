@@ -46,6 +46,7 @@ CHANNEL_FEATURES = ("channel_types", "channel_regions", "channel_spectra")
 #: ``Data.dont_include`` can withhold
 MODEL_INPUTS = ("channel_positions", *CHANNEL_FEATURES, "sample_times")
 NEURO_VARIANT_PREFIX = "neuro_variant_"
+EXTRA_NEURO_PREFIX = "extra_neuro_"
 
 
 def batch_neuro_variants(data: tp.Mapping[str, tp.Any]) -> dict[str, tp.Any]:
@@ -57,6 +58,15 @@ def batch_neuro_variants(data: tp.Mapping[str, tp.Any]) -> dict[str, tp.Any]:
     }
 
 
+def batch_extra_neuro(data: tp.Mapping[str, tp.Any]) -> dict[str, tp.Any]:
+    """The :attr:`Data.extra_neuro` fields of a batch's ``data``, by modality name."""
+    return {
+        key.removeprefix(EXTRA_NEURO_PREFIX): value
+        for key, value in data.items()
+        if key.startswith(EXTRA_NEURO_PREFIX)
+    }
+
+
 class Data(ns.BaseModel):
     """Create dataloaders for brain-modeling experiments."""
 
@@ -64,6 +74,9 @@ class Data(ns.BaseModel):
     neuro: ns.extractors.BaseExtractor
     # name -> updates of neuro's fields, for models whose forward takes neuro_variants
     neuro_variants: dict[str, dict[str, tp.Any]] = {}
+    # Secondary modality extractors (e.g. PairedFnirsExtractor), emitted as
+    # flat ``extra_neuro_<name>`` tensor keys in ``Batch.data``
+    extra_neuro: dict[str, ns.extractors.BaseExtractor] | None = None
     target: ns.extractors.BaseExtractor
     channel_positions: ns.extractors.ChannelPositions | None = None
     channel_types: ns.extractors.ChannelType | None = None
@@ -103,11 +116,14 @@ class Data(ns.BaseModel):
     seed: int | None = None
     # Extra batch fields of group ids, e.g. stimulus_id for RetrievalSetMetric
     group_ids: dict[str, ns.extractors.BaseExtractor] = {}
+    # Joint batch transforms (CutCat, Mixup) applied only to the train split
+    joint_batch_transforms: list[ns.extractors.batch_transforms.JointBatchTransform] = []
     # Others
     summary_columns: list[str] = []
 
     _group_extractors: dict[str, ns.extractors.BaseExtractor] = {}
     _variant_extractors: dict[str, ns.extractors.BaseExtractor] = {}
+    _extra_neuro_extractors: dict[str, ns.extractors.BaseExtractor] = {}
 
     @model_validator(mode="before")
     @classmethod
@@ -162,6 +178,15 @@ class Data(ns.BaseModel):
             config.update(updates)
             variant = type(self.neuro).model_validate(dict(config))
             self._variant_extractors[f"{NEURO_VARIANT_PREFIX}{name}"] = variant
+        self._extra_neuro_extractors = {
+            f"{EXTRA_NEURO_PREFIX}{name}": ext
+            for name, ext in (self.extra_neuro or {}).items()
+        }
+        extra_taken = set(self._variant_extractors) | set(self._extra_neuro_extractors)
+        if extra_clash := extra_taken & set(self.group_ids):
+            raise ValueError(
+                f"data.group_ids {sorted(extra_clash)} clash with neuro_variants / extra_neuro"
+            )
 
     @property
     def group_fields(self) -> list[str]:
@@ -194,6 +219,7 @@ class Data(ns.BaseModel):
         extractors = {
             "neuro": self.neuro,
             **self._variant_extractors,
+            **self._extra_neuro_extractors,
             "target": self.target,
             **self._group_extractors,
         }
@@ -230,6 +256,8 @@ class Data(ns.BaseModel):
             extractors=extractors,  # type: ignore[arg-type]
         )
         dataset = segmenter.apply(events)
+        if self.joint_batch_transforms:
+            dataset.joint_batch_transforms = tuple(self.joint_batch_transforms)
         dataset.prepare()
         dataset = with_channel_subset(dataset)
 
@@ -293,6 +321,7 @@ class Data(ns.BaseModel):
                     name: _without_augmentations(ext)
                     for name, ext in split_dataset.extractors.items()
                 }
+                split_dataset.joint_batch_transforms = ()
             LOGGER.info(f"# {split} segments: {len(split_dataset)} \n")
 
             sampler: torch.utils.data.Sampler | None = None

@@ -1,0 +1,29 @@
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+# All rights reserved.
+#
+# This source code is licensed under the license found in the
+# LICENSE file in the root directory of this source tree.
+
+# meg/word variant using SigLipLoss + T5-large (layer 12 of 24, relative depth 0.5).
+
+data:
+  target:
+    =replace=: true
+    name: HuggingFaceWord
+    model_name: google-t5/t5-large
+    layers: 0.5
+    aggregation: trigger
+    infra:
+      cluster: !!python/name:neuralbench.config_manager.CLUSTER
+      keep_in_ram: true
+      timeout_min: 180
+      gpus_per_node: 1
+      cpus_per_task: 10
+      min_samples_per_job: 16
+brain_model_output_size: 1024
+loss:
+  =replace=: true
+  name: SigLipLoss
+  norm_kind: y
+  temperature: true
+  bias: true

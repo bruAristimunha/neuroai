@@ -188,13 +188,18 @@ class BenchmarkAggregator(ns.BaseModel):
     loss_to_metric_mapping: dict[str, str] = {
         "CrossEntropyLoss": "test/bal_acc",
         "BCEWithLogitsLoss": "test/f1_score_macro",
+        "MaskedBCEWithLogitsLoss": "test/auprc",
+        "GeneralizedDiceLoss": "test/event_iou_f1",
         "MSELoss": "test/pearsonr",
         "L1Loss": "test/mae",  # currently emg/pose only
         "MultiLoss": "test/bmae",  # currently sleep-onset only
         "ClipLoss": "test/full_retrieval/inv_norm_rank_mean",
         "DistributedClipLoss": "test/full_retrieval/inv_norm_rank_mean",  # multi-GPU
+        "SigLipLoss": "test/full_retrieval/inv_norm_rank_mean",
         "CTCLoss": "test/CER",  # currently emg/typing only
         "PoissonNLLLoss": "test/bits_per_spike",  # spike counts
+        "SubjectLevelCrossEntropyLoss": "test/bal_acc",
+        "SupervisedContrastiveLoss": "test/bal_acc",
     }
 
     def prepare(self) -> None:

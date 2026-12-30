@@ -515,8 +515,124 @@ class _ChannelSlots:
 
     def collate(self, outputs: batch_transforms.Outputs) -> dict[str, torch.Tensor]:
         if self.channel_order == "per_recording":  # side outputs: by subclasses
-            outputs = outputs | batch_transforms.Padding(dim=0).run({"": outputs[""]})
+            padded = batch_transforms.Padding(dim=0).run({"": outputs[""]})
+            outputs = outputs | {"": padded[""], "ch_mask": padded["mask"]}
         return super().collate(outputs)  # type: ignore[misc]
+
+
+class Whitening(base.BaseModel):
+    """Spatial (ZCA) whitening of each recording: channels become uncorrelated with
+    unit variance, each staying tied to its sensor.
+
+    Parameters
+    ----------
+    shrinkage : float, default=1e-3
+        Shrinkage of the covariance towards its mean variance, in (0, 1]: it bounds
+        the amplification of the weakest spatial patterns (smaller shrinkage,
+        stronger amplification).
+    duration : "all" or float, default="all"
+        Part of the recording on which the covariance is computed: all of it, or
+        its first seconds (e.g. a calibration period).
+    """
+
+    shrinkage: float = pydantic.Field(1e-3, gt=0, le=1)
+    duration: tp.Literal["all"] | pydantic.PositiveFloat = "all"
+
+
+def _ems_scale(data: np.ndarray, alpha: float = 1e-3) -> np.ndarray:
+    """Causal exponential moving standardization along the last axis."""
+    if data.shape[-1] == 0:
+        return data
+    b = np.array([alpha], dtype=np.float64)
+    a = np.array([1.0, -(1.0 - alpha)], dtype=np.float64)
+    x = np.asarray(data, dtype=np.float64)
+    zi_unit = scipy.signal.lfilter_zi(b, a)
+    zi_mu = zi_unit[None, :] * x[:, :1]
+    mu, _ = scipy.signal.lfilter(b, a, x, axis=-1, zi=zi_mu)
+    sq_diff = (x - mu) ** 2
+    init_var = np.maximum(sq_diff[:, :1], 1e-12)
+    zi_var = zi_unit[None, :] * init_var
+    var, _ = scipy.signal.lfilter(b, a, sq_diff, axis=-1, zi=zi_var)
+    std = np.maximum(np.sqrt(np.maximum(var, 0.0)), 1e-12)
+    return ((x - mu) / std).astype(data.dtype, copy=False)
+
+
+def _median_mad_scale(
+    data: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Per-channel median / MAD normalization: ``(x - median) / (1.4826 * MAD + 1e-6)``."""
+    med = np.median(data, axis=-1, keepdims=True)
+    mad = np.median(np.abs(data - med), axis=-1, keepdims=True)
+    scale = 1.4826 * mad + 1e-6
+    out = (data - med) / scale
+    return (
+        out.astype(data.dtype, copy=False),
+        np.asarray(med.squeeze(-1), dtype=np.float32),
+        np.asarray(scale.squeeze(-1), dtype=np.float32),
+    )
+
+
+def _causal_rqn_scale(data: np.ndarray, window_samples: int) -> np.ndarray:
+    """Causal sliding-window median & IQR normalization."""
+    n_ch, n_times = data.shape
+    if n_times == 0:
+        return data
+    w = max(2, min(window_samples, n_times))
+    out = np.empty_like(data, dtype=np.float32)
+    # Prefix t < w - 1: expanding window [0..t]
+    prefix_end = min(w - 1, n_times)
+    for t in range(prefix_end):
+        win = data[:, : t + 1]
+        q25, med, q75 = np.quantile(win, [0.25, 0.5, 0.75], axis=-1)
+        iqr = np.maximum(q75 - q25, 1e-6)
+        out[:, t] = (data[:, t] - med) / iqr
+    # Bulk t >= w - 1: chunked causal sliding window [t - w + 1 .. t]
+    if n_times >= w:
+        view = np.lib.stride_tricks.sliding_window_view(data, w, axis=-1)
+        n_windows = view.shape[1]
+        chunk = 512
+        for start_idx in range(0, n_windows, chunk):
+            stop_idx = min(start_idx + chunk, n_windows)
+            q25, med, q75 = np.quantile(
+                view[:, start_idx:stop_idx, :], [0.25, 0.5, 0.75], axis=-1
+            )
+            iqr = np.maximum(q75 - q25, 1e-6)
+            out[:, w - 1 + start_idx : w - 1 + stop_idx] = (
+                data[:, w - 1 + start_idx : w - 1 + stop_idx] - med
+            ) / iqr
+    return out
+
+
+def _apply_whitening(data: np.ndarray, sfreq: float, whitening: Whitening) -> np.ndarray:
+    """Apply spatial ZCA whitening to ``data`` of shape ``(n_channels, n_times)``."""
+    duration = whitening.duration
+    stop = None if duration == "all" else int(duration * sfreq)
+    if stop is not None and stop < 2:
+        raise ValueError(
+            f"whitening.duration={duration}s gives {stop} samples at "
+            f"{sfreq} Hz; need at least 2"
+        )
+    cov = np.atleast_2d(np.cov(data[:, :stop]))
+    n, g = len(cov), whitening.shrinkage
+    cov = (1 - g) * cov + g * np.trace(cov) / n * np.eye(n)
+    evals, evecs = np.linalg.eigh(cov)
+    return (evecs * evals**-0.5) @ evecs.T @ data
+
+
+def _apply_euclidean_align(data: np.ndarray) -> np.ndarray:
+    """Apply unsupervised per-recording Euclidean Alignment ``R^{-1/2} X``."""
+    n_ch, n_times = data.shape
+    if n_ch == 0 or n_times == 0:
+        return data
+    x = np.asarray(data, dtype=np.float64)
+    cov = (x @ x.T) / float(n_times)
+    scale = max(float(np.trace(cov)) / max(n_ch, 1), 1e-24)
+    eps = 1e-6 * scale
+    cov = cov + eps * np.eye(n_ch)
+    evals, evecs = np.linalg.eigh(cov)
+    evals = np.maximum(evals, max(eps * 1e-4, 1e-24))
+    r_inv_sqrt = (evecs * (evals**-0.5)) @ evecs.T
+    return (r_inv_sqrt @ x).astype(data.dtype, copy=False)
 
 
 class MneRaw(_ChannelSlots, BaseExtractor):
@@ -566,9 +682,14 @@ class MneRaw(_ChannelSlots, BaseExtractor):
         Whether to apply projectors stored in the MNE raw object. They are defined on the
         sensor signals, so they are applied right after channel selection, before any
         referencing, filtering or scaling.
-    filter : tuple of (float or None, float or None), optional
-        Band-pass filter limits as ``(l_freq, h_freq)``. If None, no band-pass
-        filtering is applied.
+    filter : tuple of (float or None, float or None) or dict, optional
+        Band-pass filter limits as ``(l_freq, h_freq)``, or a per-channel-type
+        mapping ``{ch_type: (l_freq, h_freq)}`` (e.g. ``{"eeg": (0.3, 40.0),
+        "emg": (10.0, None)}``). If None, no band-pass filtering is applied.
+    filter_phase : {"zero", "forward"}, default="zero"
+        Filter phase mode. ``"zero"`` applies zero-phase filtering; ``"forward"``
+        applies causal forward-only filtering (``phase="forward"`` for IIR,
+        ``phase="minimum"`` for FIR).
     on_filter_too_long : {"raise", "drop"}, default="raise"
         What to do when the highpass and/or lowpass of ``filter`` needs an FIR
         design longer than the recording (its longest segment between ``EDGE`` /
@@ -593,12 +714,20 @@ class MneRaw(_ChannelSlots, BaseExtractor):
         Whether to drop channels marked as bad in the MNE info structure.
     mne_cpus : int, default=-1
         Number of CPUs to use for multiprocessing in MNE operations.
-    scaler : {"RobustScaler", "StandardScaler"}, optional
-        scikit-learn scaler normalizing each channel. The fitted stats are cached
-        in the header as ``scaler_center`` and ``scaler_scale``
-        (``x = x_cached * scale + center``; exact only without
-        ``MegExtractor.whitening``, and before post-load steps like
-        ``scale_factor``).
+    scaler : {"RobustScaler", "StandardScaler", "EMS", "MedianMAD", "CausalRQN"}, optional
+        Channel normalization applied after filtering/resampling: scikit-learn
+        scalers (``"RobustScaler"``, ``"StandardScaler"``), causal exponential
+        moving standardization (``"EMS"``), median/MAD (``"MedianMAD"``), or
+        causal sliding-window median/IQR (``"CausalRQN"``).
+    causal_rqn_window_s : float, default=5.0
+        Sliding-window duration (seconds) used when ``scaler="CausalRQN"``.
+    whitening : Whitening or dict, optional
+        Spatial ZCA whitening of each recording after scaling.
+    euclidean_align : bool, default=False
+        If True, apply unsupervised Euclidean Alignment ``R^{-1/2} X`` per
+        recording after scaling/whitening.
+    asinh_scale : float, optional
+        If set, apply ``arcsinh(x / asinh_scale)`` after scaling/alignment.
     store_dtype : {"float32", "float16"}, default="float32"
         Cache dtype. Reads always return float32.
     scale_factor : float, optional
@@ -654,9 +783,14 @@ class MneRaw(_ChannelSlots, BaseExtractor):
     baseline_mode: BaselineMode = "mean"
     picks: str | tuple[str, ...] = pydantic.Field(("data",), min_length=1)
     apply_proj: bool = False
-    filter: tuple[float | None, float | None] | None = None
+    filter: (
+        tuple[float | None, float | None]
+        | dict[str, tuple[float | None, float | None]]
+        | None
+    ) = None
     on_filter_too_long: tp.Literal["raise", "drop"] = "raise"
     filter_method: tp.Literal["fir", "iir"] = "fir"
+    filter_phase: tp.Literal["zero", "forward"] = "zero"
     iir_params: dict[str, tp.Any] | None = None
     apply_hilbert: bool = False
     notch_filter: float | list[float] | None = None
@@ -667,7 +801,14 @@ class MneRaw(_ChannelSlots, BaseExtractor):
         cpus_per_task=10,
         version="1",
     )
-    scaler: None | tp.Literal["RobustScaler", "StandardScaler"] = None
+    scaler: (
+        None
+        | tp.Literal["RobustScaler", "StandardScaler", "EMS", "MedianMAD", "CausalRQN"]
+    ) = None
+    causal_rqn_window_s: pydantic.PositiveFloat = 5.0
+    whitening: Whitening | None = None
+    euclidean_align: bool = False
+    asinh_scale: pydantic.PositiveFloat | None = None
     store_dtype: tp.Literal["float32", "float16"] = "float32"
     scale_factor: float | None = None
     clamp: float | None = None
@@ -787,6 +928,7 @@ class MneRaw(_ChannelSlots, BaseExtractor):
                 self.mne_cpus,
                 self.filter_method,
                 self.iir_params,
+                self.filter_phase,
             )
 
         if self.apply_hilbert:
@@ -797,17 +939,59 @@ class MneRaw(_ChannelSlots, BaseExtractor):
             raw.load_data()
             raw = raw.resample(float(self.frequency), n_jobs=self.mne_cpus, verbose=False)
 
-        scaler = None
-        if self.scaler is not None:
-            raw.load_data()
-            scaler = getattr(sklearn.preprocessing, self.scaler)()
-            raw._data = scaler.fit_transform(raw._data.T).T
+        raw = self._post_filter_raw(raw)
+        scaler_header = self._apply_scaler_and_transforms(raw)
 
         self._fill_non_finite(raw, event)  # values made non-finite by the steps above
 
         ta = MneTimedArray.from_native(raw)
-        ta.header.update(_scaler_header(scaler))
+        ta.header.update(scaler_header)
         return ta
+
+    def _post_filter_raw(self, raw: mne.io.Raw) -> mne.io.Raw:
+        """Hook for subclass post-filter/resample raw transforms before scaling."""
+        return raw
+
+    def _apply_scaler_and_transforms(
+        self, raw: mne.io.Raw
+    ) -> dict[str, np.ndarray | None]:
+        """Apply scaling, whitening, Euclidean alignment, and asinh scaling in place."""
+        scaler_header: dict[str, np.ndarray | None] = {
+            "scaler_center": None,
+            "scaler_scale": None,
+        }
+        if self.scaler is not None:
+            raw.load_data()
+            if self.scaler in ("RobustScaler", "StandardScaler"):
+                scaler = getattr(sklearn.preprocessing, self.scaler)()
+                raw._data = scaler.fit_transform(raw._data.T).T
+                scaler_header = _scaler_header(scaler)
+            elif self.scaler == "EMS":
+                raw._data = _ems_scale(raw._data)
+            elif self.scaler == "MedianMAD":
+                raw._data, center, scale = _median_mad_scale(raw._data)
+                scaler_header = {"scaler_center": center, "scaler_scale": scale}
+            elif self.scaler == "CausalRQN":
+                window_samples = max(
+                    2, int(round(self.causal_rqn_window_s * float(raw.info["sfreq"])))
+                )
+                raw._data = _causal_rqn_scale(raw._data, window_samples)
+
+        if self.whitening is not None:
+            raw.load_data()
+            raw._data = _apply_whitening(
+                raw._data, float(raw.info["sfreq"]), self.whitening
+            )
+
+        if self.euclidean_align:
+            raw.load_data()
+            raw._data = _apply_euclidean_align(raw._data)
+
+        if self.asinh_scale is not None:
+            raw.load_data()
+            raw._data = np.arcsinh(raw._data / float(self.asinh_scale))
+
+        return scaler_header
 
     def _fill_non_finite(self, raw: mne.io.Raw, event: etypes.MneRaw) -> None:
         """Replace non-finite values of ``raw`` with ``fill_non_finite`` (in place)."""
@@ -890,22 +1074,50 @@ class MneRaw(_ChannelSlots, BaseExtractor):
 
     @staticmethod
     def _notch_filter(
-        raw: mne.io.Raw, notch_filter: float | list[float], mne_cpus: int | None
+        raw: mne.io.Raw,
+        notch_filter: float | list[float],
+        mne_cpus: int | None,
+        harmonics: bool = True,
     ) -> mne.io.Raw:
-        notch_filter = [notch_filter] if isinstance(notch_filter, float) else notch_filter
-        notch_freqs: list[float] = []
+        notch_list = (
+            [notch_filter] if isinstance(notch_filter, (int, float)) else notch_filter
+        )
+        mne_freqs: list[float] = []
+        iir_freqs: list[float] = []
         nyquist = raw.info["sfreq"] / 2
-        for freq in notch_filter:
-            harmonics = np.arange(freq, min(nyquist, 301), freq).tolist()  # type: ignore
-            # MNE's notch stop band (f + f / 400 + 0.5 Hz) must end below Nyquist
-            notch_freqs.extend(f for f in harmonics if f * 1.0025 + 0.5 < nyquist)
+        for freq in notch_list:
+            candidates = (
+                np.arange(freq, min(nyquist, 301), freq).tolist()
+                if harmonics
+                else [float(freq)]
+            )
+            for f in candidates:
+                if f <= 0 or f >= nyquist:
+                    continue
+                # MNE's default FIR notch stop band (f + f / 400 + 0.5 Hz) requires
+                # both f * 1.0025 + 0.5 < nyquist and f - f / 400 - 0.5 > 0.
+                if f - f / 400 - 0.5 <= 0:
+                    iir_freqs.append(float(f))
+                elif f * 1.0025 + 0.5 < nyquist:
+                    mne_freqs.append(float(f))
 
-        if len(notch_freqs) == 0:
+        if not mne_freqs and not iir_freqs:
             logger.info("Not applying notch filter as no valid frequencies were found.")
-        else:
-            logger.info("Applying notch filter with notch_freqs=%s", sorted(notch_freqs))
+            return raw
+
+        if iir_freqs:
+            logger.info(
+                "Applying IIR notch filter with notch_freqs=%s", sorted(iir_freqs)
+            )
+            raw.load_data()
+            sfreq = float(raw.info["sfreq"])
+            for f in iir_freqs:
+                b, a = scipy.signal.iirnotch(f, Q=2.5, fs=sfreq)
+                raw._data = scipy.signal.filtfilt(b, a, raw._data, axis=-1)
+        if mne_freqs:
+            logger.info("Applying notch filter with notch_freqs=%s", sorted(mne_freqs))
             raw = raw.notch_filter(
-                notch_freqs,
+                mne_freqs,
                 picks="all",  # see the picks note in _band_filter
                 phase="zero",
                 filter_length="auto",
@@ -914,13 +1126,15 @@ class MneRaw(_ChannelSlots, BaseExtractor):
         return raw
 
     @staticmethod
-    def _band_filter(
+    def _filter_band(
         raw: mne.io.Raw,
         freqs: tuple[float | None, float | None],
+        picks: str,
         on_too_long: tp.Literal["raise", "drop"],
         mne_cpus: int | None,
         method: tp.Literal["fir", "iir"],
         iir_params: dict[str, tp.Any] | None,
+        phase: tp.Literal["zero", "forward"],
     ) -> mne.io.Raw:
         l_freq, h_freq = freqs
         sfreq = raw.info["sfreq"]
@@ -941,14 +1155,13 @@ class MneRaw(_ChannelSlots, BaseExtractor):
         if method == "iir":
             if l_freq is None and h_freq is None:
                 return raw
-            # zero-phase (forward-backward) IIR: no minimum length, no dropped cutoff
             return raw.filter(
                 l_freq,
                 h_freq,
-                picks="all",
+                picks=picks,
                 method="iir",
                 iir_params=None if iir_params is None else dict(iir_params),
-                phase="zero",
+                phase=phase,
                 skip_by_annotation=skip_by_annotation,
                 n_jobs=mne_cpus,
                 verbose=False,
@@ -989,35 +1202,58 @@ class MneRaw(_ChannelSlots, BaseExtractor):
                 h_freq = None
         if l_freq is None and h_freq is None:
             return raw
+        fir_phase = "minimum" if phase == "forward" else "zero"
         # picks="all": _pick_channels already narrowed to self.picks, and MNE's
         # default would re-narrow to "data", skipping ecg/eog/emg/misc picks
         return raw.filter(
             l_freq,
             h_freq,
-            picks="all",
+            picks=picks,
+            phase=fir_phase,
             skip_by_annotation=skip_by_annotation,
             n_jobs=mne_cpus,
             verbose=False,
         )
 
-
-class Whitening(base.BaseModel):
-    """Spatial (ZCA) whitening of each recording: channels become uncorrelated with
-    unit variance, each staying tied to its sensor.
-
-    Parameters
-    ----------
-    shrinkage : float, default=1e-3
-        Shrinkage of the covariance towards its mean variance, in (0, 1]: it bounds
-        the amplification of the weakest spatial patterns (smaller shrinkage,
-        stronger amplification).
-    duration : "all" or float, default="all"
-        Part of the recording on which the covariance is computed: all of it, or
-        its first seconds (e.g. a calibration period).
-    """
-
-    shrinkage: float = pydantic.Field(1e-3, gt=0, le=1)
-    duration: tp.Literal["all"] | pydantic.PositiveFloat = "all"
+    @staticmethod
+    def _band_filter(
+        raw: mne.io.Raw,
+        freqs: (
+            tuple[float | None, float | None]
+            | dict[str, tuple[float | None, float | None]]
+        ),
+        on_too_long: tp.Literal["raise", "drop"],
+        mne_cpus: int | None,
+        method: tp.Literal["fir", "iir"],
+        iir_params: dict[str, tp.Any] | None,
+        phase: tp.Literal["zero", "forward"] = "zero",
+    ) -> mne.io.Raw:
+        if isinstance(freqs, dict):
+            present = set(raw.get_channel_types())
+            for ch_type, ch_freqs in freqs.items():
+                if ch_type not in present:
+                    continue
+                raw = MneRaw._filter_band(
+                    raw,
+                    ch_freqs,
+                    picks=ch_type,
+                    on_too_long=on_too_long,
+                    mne_cpus=mne_cpus,
+                    method=method,
+                    iir_params=iir_params,
+                    phase=phase,
+                )
+            return raw
+        return MneRaw._filter_band(
+            raw,
+            freqs,
+            picks="all",
+            on_too_long=on_too_long,
+            mne_cpus=mne_cpus,
+            method=method,
+            iir_params=iir_params,
+            phase=phase,
+        )
 
 
 class MegExtractor(MneRaw):
@@ -1055,7 +1291,6 @@ class MegExtractor(MneRaw):
     picks: str | tuple[str, ...] = pydantic.Field(("meg",), min_length=1)
     apply_sss: bool | tp.Literal["maxshield"] = False
     compensation_grade: int | None = None
-    whitening: Whitening | None = None
 
     def _preprocess_raw(self, raw: mne.io.Raw, event: etypes.MneRaw) -> MneTimedArray:
         grade = self.compensation_grade
@@ -1072,21 +1307,7 @@ class MegExtractor(MneRaw):
                 "compensation signals are left in the data. Set apply_sss='maxshield' "
                 "on MegExtractor to remove them."
             )
-        ta = super()._preprocess_raw(raw, event)
-        if self.whitening is not None:
-            duration = self.whitening.duration
-            stop = None if duration == "all" else int(duration * ta.frequency)
-            if stop is not None and stop < 2:
-                raise ValueError(
-                    f"whitening.duration={duration}s gives {stop} samples at "
-                    f"{ta.frequency} Hz; need at least 2"
-                )
-            cov = np.cov(ta.data[:, :stop])
-            n, g = len(cov), self.whitening.shrinkage
-            cov = (1 - g) * cov + g * np.trace(cov) / n * np.eye(n)
-            evals, evecs = np.linalg.eigh(cov)
-            ta.data = (evecs * evals**-0.5) @ evecs.T @ ta.data
-        return ta
+        return super()._preprocess_raw(raw, event)
 
     def _needs_sss(self, raw: mne.io.Raw) -> bool:
         info = raw.info
@@ -1153,6 +1374,21 @@ class EegExtractor(MneRaw):
     picks: tuple[str, ...] = pydantic.Field(("eeg",), min_length=1)
 
 
+class PsgExtractor(MneRaw):
+    """
+    Polysomnography (PSG) feature extractor preserving multi-modal sleep channels.
+
+    Parameters
+    ----------
+    picks : tuple of str, default=("eeg", "eog", "emg", "ecg", "misc")
+    """
+
+    event_types: tp.Literal["Eeg"] = "Eeg"
+    picks: tuple[str, ...] = pydantic.Field(
+        ("eeg", "eog", "emg", "ecg", "misc"), min_length=1
+    )
+
+
 class EmgExtractor(MneRaw):
     """
     EMG feature extractor.
@@ -1160,10 +1396,23 @@ class EmgExtractor(MneRaw):
     Parameters
     ----------
     picks : tuple of str, default=("emg",)
+    rectify : bool, default=False
+        If True, take ``abs(signal)`` after filtering/resampling.
+    envelope_lowpass : float, optional
+        1st-order Butterworth low-pass cutoff (Hz) for linear envelope extraction.
+    envelope_clip : tuple of (float, float), optional
+        Optional ``(min, max)`` clipping applied after envelope extraction.
+    mu_law : float, optional
+        If set, apply :math:`\\mu`-law compression
+        ``sign(x) * log(1 + mu * |x|) / log(1 + mu)``.
     """
 
     event_types: tp.Literal["Emg"] = "Emg"
     picks: tuple[str, ...] = pydantic.Field(("emg",), min_length=1)
+    rectify: bool = False
+    envelope_lowpass: pydantic.PositiveFloat | None = None
+    envelope_clip: tuple[float, float] | None = None
+    mu_law: pydantic.PositiveFloat | None = None
 
     def model_post_init(self, log__: tp.Any) -> None:
         super().model_post_init(log__)
@@ -1172,6 +1421,43 @@ class EmgExtractor(MneRaw):
                 "CommonAverageReference is not supported for EMG; CAR is a reference "
                 "manipulation for EEG-like data (eeg, ecog, seeg, dbs)."
             )
+        if (
+            self.envelope_clip is not None
+            and self.envelope_clip[0] >= self.envelope_clip[1]
+        ):
+            raise ValueError(
+                f"envelope_clip must be (min, max) with min < max, got {self.envelope_clip}"
+            )
+
+    def _post_filter_raw(self, raw: mne.io.Raw) -> mne.io.Raw:
+        if (
+            not self.rectify
+            and self.envelope_lowpass is None
+            and self.envelope_clip is None
+            and self.mu_law is None
+        ):
+            return raw
+        raw.load_data()
+        data = raw._data
+        if self.rectify:
+            data = np.abs(data)
+        if self.envelope_lowpass is not None:
+            nyquist = float(raw.info["sfreq"]) / 2.0
+            cutoff = float(self.envelope_lowpass)
+            if cutoff < nyquist:
+                sos = scipy.signal.butter(1, cutoff / nyquist, btype="low", output="sos")
+                zi_unit = scipy.signal.sosfilt_zi(sos)
+                zi = zi_unit[:, None, :] * data[:, :1]
+                data, _ = scipy.signal.sosfilt(sos, data, axis=-1, zi=zi)
+                if self.rectify:
+                    data = np.maximum(data, 0.0)
+        if self.envelope_clip is not None:
+            data = np.clip(data, self.envelope_clip[0], self.envelope_clip[1])
+        if self.mu_law is not None:
+            mu = float(self.mu_law)
+            data = np.sign(data) * np.log1p(mu * np.abs(data)) / np.log1p(mu)
+        raw._data = data
+        return raw
 
 
 class EcgExtractor(MneRaw):
@@ -1463,6 +1749,253 @@ class IeegSpectrogram(SpectrogramMixin, IeegExtractor):
 
 class MegSpectrogram(SpectrogramMixin, MegExtractor):
     """``MegExtractor`` emitting a spectrogram, see :class:`SpectrogramMixin`."""
+
+
+DEFAULT_EEG_BANDS: dict[str, tuple[float, float]] = {
+    "delta": (1.0, 4.0),
+    "theta": (4.0, 8.0),
+    "alpha": (8.0, 14.0),
+    "beta": (14.0, 31.0),
+    "gamma": (31.0, 50.0),
+}
+
+
+def _kalman_lds_smooth(
+    seq: np.ndarray,
+    transition_cov: float,
+    obs_cov: float,
+    *,
+    bidirectional: bool = True,
+) -> np.ndarray:
+    """Scalar per-(channel, feature) Kalman filter / RTS smoother across axis 1."""
+    n_ch, n_win, n_feat = seq.shape
+    if n_win <= 1:
+        return seq
+    q = float(transition_cov)
+    r = float(obs_cov)
+    x_filt = np.empty_like(seq, dtype=np.float64)
+    p_filt = np.empty((n_win,), dtype=np.float64)
+    p_pred = np.empty((n_win,), dtype=np.float64)
+
+    x_filt[:, 0, :] = seq[:, 0, :]
+    p_filt[0] = r
+    p_pred[0] = r
+    for t in range(1, n_win):
+        p_t = p_filt[t - 1] + q
+        k_t = p_t / (p_t + r)
+        x_filt[:, t, :] = x_filt[:, t - 1, :] + k_t * (seq[:, t, :] - x_filt[:, t - 1, :])
+        p_filt[t] = (1.0 - k_t) * p_t
+        p_pred[t] = p_t
+
+    if not bidirectional:
+        return x_filt.astype(seq.dtype, copy=False)
+
+    x_smooth = np.empty_like(x_filt)
+    x_smooth[:, -1, :] = x_filt[:, -1, :]
+    for t in range(n_win - 2, -1, -1):
+        gain = p_filt[t] / p_pred[t + 1]
+        x_smooth[:, t, :] = x_filt[:, t, :] + gain * (
+            x_smooth[:, t + 1, :] - x_filt[:, t, :]
+        )
+    return x_smooth.astype(seq.dtype, copy=False)
+
+
+class BandFeatureExtractor(EegExtractor):
+    """Extract band-wise Differential Entropy (DE) and/or PSD features per channel.
+
+    Parameters
+    ----------
+    bands : dict of str to (float, float)
+        Frequency bands ``{name: (low_hz, high_hz)}``. Defaults to 5 SEED bands.
+    feature_kind : {"de", "psd", "de_and_psd"}, default="de"
+        Differential entropy ``0.5 * log(2 * pi * e * var)``, mean band PSD, or both.
+    window_duration : float, default=1.0
+        Window length in seconds.
+    window_stride : float, default=1.0
+        Step between consecutive windows in seconds.
+    pack_windows : bool, default=True
+        If True, flatten ``(windows, features)`` into ``(C, W * F)``;
+        otherwise emit ``(C, W, F)``.
+    baseline_duration : float, optional
+        If set, subtract mean band features over ``[start - baseline_duration, start)``.
+    lds_smoothing : bool, default=False
+        If True, apply Linear Dynamical System (Kalman / RTS) smoothing across windows.
+    lds_transition_cov : float, default=0.01
+        LDS transition variance ``Q``.
+    lds_obs_cov : float, default=1.0
+        LDS observation variance ``R``.
+    """
+
+    bands: dict[str, tuple[float, float]] = dict(DEFAULT_EEG_BANDS)
+    feature_kind: tp.Literal["de", "psd", "de_and_psd"] = "de"
+    window_duration: pydantic.PositiveFloat = 1.0
+    window_stride: pydantic.PositiveFloat = 1.0
+    pack_windows: bool = True
+    baseline_duration: pydantic.PositiveFloat | None = None
+    lds_smoothing: bool = False
+    lds_transition_cov: pydantic.PositiveFloat = 0.01
+    lds_obs_cov: pydantic.PositiveFloat = 1.0
+
+    def model_post_init(self, log__: tp.Any) -> None:
+        super().model_post_init(log__)
+        if not self.bands:
+            raise ValueError("bands must be non-empty")
+        for band_name, (low, high) in self.bands.items():
+            if low < 0.0 or low >= high:
+                raise ValueError(
+                    f"Band {band_name!r} must satisfy 0 <= low < high, got {(low, high)}"
+                )
+
+    def _exclude_from_cache_uid(self) -> list[str]:
+        return super()._exclude_from_cache_uid() + [
+            "bands",
+            "feature_kind",
+            "window_duration",
+            "window_stride",
+            "pack_windows",
+            "baseline_duration",
+            "lds_smoothing",
+            "lds_transition_cov",
+            "lds_obs_cov",
+        ]
+
+    def _window_band_features(self, data: np.ndarray, sfreq: float) -> np.ndarray:
+        """Compute ``(C, W, F)`` DE/PSD features for ``data`` of shape ``(C, T)``."""
+        n_ch, n_times = data.shape
+        n_win = max(1, round(float(self.window_duration) * sfreq))
+        n_stride = max(1, round(float(self.window_stride) * sfreq))
+        if n_times < n_win:
+            data = np.pad(data, [(0, 0), (0, n_win - n_times)])
+        windows = np.lib.stride_tricks.sliding_window_view(data, n_win, axis=-1)[
+            :, ::n_stride, :
+        ]
+        # Remove per-window DC mean so DE reflects oscillatory variance cleanly
+        windows = windows - windows.mean(axis=-1, keepdims=True)
+        n_fft = max(n_win, int(np.ceil(sfreq)))
+        freqs = np.fft.rfftfreq(n_fft, d=1.0 / sfreq)
+        fft_vals = np.fft.rfft(windows, n=n_fft, axis=-1)
+        mag_sq = np.abs(fft_vals) ** 2
+        weights = np.full(len(freqs), 2.0, dtype=np.float64)
+        weights[0] = 1.0
+        if n_fft % 2 == 0:
+            weights[-1] = 1.0
+        power = mag_sq / float(n_win)
+
+        de_list: list[np.ndarray] = []
+        psd_list: list[np.ndarray] = []
+        for low, high in self.bands.values():
+            mask = (freqs >= low) & (freqs < high)
+            if not mask.any():
+                idx = int(np.argmin(np.abs(freqs - 0.5 * (low + high))))
+                mask = np.zeros_like(freqs, dtype=bool)
+                mask[idx] = True
+            band_var = np.sum(mag_sq[..., mask] * weights[mask], axis=-1) / float(
+                n_fft * n_win
+            )
+            band_de = 0.5 * np.log(2.0 * np.pi * np.e * np.maximum(band_var, 1e-12))
+            band_psd = np.mean(power[..., mask], axis=-1)
+            de_list.append(band_de)
+            psd_list.append(band_psd)
+
+        de_arr = np.stack(de_list, axis=-1)
+        psd_arr = np.stack(psd_list, axis=-1)
+        if self.feature_kind == "de":
+            out = de_arr
+        elif self.feature_kind == "psd":
+            out = psd_arr
+        else:
+            out = np.concatenate([de_arr, psd_arr], axis=-1)
+        return out.astype(np.float32)
+
+    def _get_timed_arrays(  # type: ignore[override]
+        self, events: list[etypes.MneRaw], start: float, duration: float
+    ) -> tp.Iterable[np.ndarray]:
+        for event in events:
+            yield self._get_band_array(event, start, duration)
+
+    def _get_band_array(
+        self, event: etypes.MneRaw, start: float, duration: float
+    ) -> np.ndarray:
+        seg_start = start + self.offset
+        ta = next(self._get_data([event]))
+        ch_names = ta.ch_names
+        ta = ta.copy(start=event.start)
+        sfreq = float(ta.frequency)
+
+        tdata = ta.overlap(start=seg_start, duration=duration)
+        sig = np.asarray(tdata.data, dtype=np.float32)
+        if self.scale_factor is not None:
+            sig = sig * self.scale_factor
+        if self.clamp is not None:
+            sig = np.clip(sig, a_min=-self.clamp, a_max=self.clamp)
+
+        feats = self._window_band_features(sig, sfreq)  # (C, W, F)
+
+        if self.lds_smoothing:
+            if feats.shape[1] > 1:
+                feats = _kalman_lds_smooth(
+                    feats,
+                    float(self.lds_transition_cov),
+                    float(self.lds_obs_cov),
+                    bidirectional=True,
+                )
+            else:
+                max_avail = min(
+                    max(duration, 30.0 * float(self.window_stride)),
+                    max(duration, seg_start + duration - event.start),
+                )
+                k = int(max(0.0, max_avail - duration) // float(self.window_stride))
+                ctx_dur = duration + k * float(self.window_stride)
+                ctx_start = seg_start - k * float(self.window_stride)
+                ctx_data = np.asarray(ta.overlap(start=ctx_start, duration=ctx_dur).data)
+                n_win = max(1, round(float(self.window_duration) * sfreq))
+                n_stride = max(1, round(float(self.window_stride) * sfreq))
+                if ctx_data.shape[-1] >= max(sig.shape[-1], n_win):
+                    rem = (ctx_data.shape[-1] - n_win) % n_stride
+                    if rem > 0:
+                        ctx_data = ctx_data[:, rem:]
+                    if self.scale_factor is not None:
+                        ctx_data = ctx_data * self.scale_factor
+                    if self.clamp is not None:
+                        ctx_data = np.clip(ctx_data, a_min=-self.clamp, a_max=self.clamp)
+                    ctx_feats = self._window_band_features(ctx_data, sfreq)
+                    smoothed = _kalman_lds_smooth(
+                        ctx_feats,
+                        float(self.lds_transition_cov),
+                        float(self.lds_obs_cov),
+                        bidirectional=False,
+                    )
+                    feats = smoothed[:, -1:, :]
+
+        if self.baseline_duration is not None:
+            b_dur = float(self.baseline_duration)
+            b_data = np.asarray(
+                ta.overlap(start=seg_start - b_dur, duration=b_dur).data,
+                dtype=np.float32,
+            )
+            if b_data.size:
+                if self.scale_factor is not None:
+                    b_data = b_data * self.scale_factor
+                if self.clamp is not None:
+                    b_data = np.clip(b_data, a_min=-self.clamp, a_max=self.clamp)
+                b_feats = self._window_band_features(b_data, sfreq).mean(
+                    axis=1, keepdims=True
+                )
+                feats = feats - b_feats
+
+        n_ch = feats.shape[0]
+        if self.pack_windows:
+            feats = feats.reshape(n_ch, -1)
+
+        channel_idx = self._get_channels(ch_names)
+        shape = (self._n_channel_slots(len(ch_names)),) + feats.shape[1:]
+        slotted = np.zeros(shape, dtype=np.float32)
+        slotted[channel_idx, ...] = feats
+        return slotted
+
+
+class EegBandFeatures(BandFeatureExtractor):
+    """EEG band-feature extractor (4/5-band DE & PSD, packed windows, baseline, LDS)."""
 
 
 def _nwb_unit_names(nwb_file: tp.Any) -> list[str]:
@@ -1830,7 +2363,7 @@ class FnirsExtractor(MneRaw):
                 "CommonAverageReference is not supported for fNIRS; CAR is a reference "
                 "manipulation for EEG-like data (eeg, ecog, seeg, dbs)."
             )
-        fields = ("apply_proj", "apply_hilbert", "notch_filter", "reference")
+        fields = ("apply_proj", "apply_hilbert", "reference")
         unsupported = [f for f in fields if getattr(self, f) not in (None, False)]
         if unsupported:
             msg = f"FnirsExtractor does not apply {unsupported}: unset them"
@@ -1889,6 +2422,12 @@ class FnirsExtractor(MneRaw):
                 raw, ppf=self.partial_pathlength_factor
             )
 
+        if self.notch_filter is not None:
+            raw.load_data()
+            raw = self._notch_filter(
+                raw, self.notch_filter, self.mne_cpus, harmonics=False
+            )
+
         if self.filter is not None:
             raw.load_data()
             raw = self._band_filter(
@@ -1898,6 +2437,7 @@ class FnirsExtractor(MneRaw):
                 self.mne_cpus,
                 self.filter_method,
                 self.iir_params,
+                self.filter_phase,
             )
 
         if self.enhance_negative_correlation:
@@ -1909,17 +2449,13 @@ class FnirsExtractor(MneRaw):
             raw.load_data()
             raw = raw.resample(float(self.frequency), n_jobs=self.mne_cpus, verbose=False)
 
-        scaler = None
-        if self.scaler is not None:
-            raw.load_data()
-            scaler = getattr(sklearn.preprocessing, self.scaler)()
-            raw._data = scaler.fit_transform(raw._data.T).T
+        scaler_header = self._apply_scaler_and_transforms(raw)
 
         # non-finite intensities, or zero ones, leave non-finite channels
         self._fill_non_finite(raw, event)
 
         ta = MneTimedArray.from_native(raw)
-        ta.header.update(_scaler_header(scaler))
+        ta.header.update(scaler_header)
         return ta
 
 

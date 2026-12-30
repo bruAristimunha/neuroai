@@ -1,0 +1,31 @@
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+# All rights reserved.
+#
+# This source code is licensed under the license found in the
+# LICENSE file in the root directory of this source tree.
+
+# Polysomnography (PSG) defaults applied on top of ``neuralbench/defaults/config.yaml``
+# preserving multi-channel EEG/EOG/EMG/ECG/MISC sleep recordings.
+
+data:
+  neuro:
+    name: PsgExtractor
+    picks: [eeg, eog, emg, ecg, misc]
+    frequency: 100.0
+    filter:
+      eeg: [0.3, 40.0]
+      eog: [0.3, 23.0]
+      emg: [10.0, null]
+    notch_filter:
+      - 50.0
+      - 60.0
+    baseline: null
+    scaler: RobustScaler
+    clamp: 20.0
+  channel_positions:
+    n_spatial_dims: 3
+    include_ref_eeg: false
+    unknown_recordings: true
+    zero_unknown: true
+brain_model_config:
+  name: EEGNet

@@ -12,6 +12,7 @@ from . import axon as _axon  # noqa: F401
 from . import barista as _barista  # noqa: F401
 from . import bbl as _bbl  # noqa: F401
 from . import bendr as _bendr  # noqa: F401
+from . import biocodec_downstream as _biocodec_downstream  # noqa: F401
 from . import brain_network_transformer as _brain_network_transformer  # noqa: F401
 from . import brainbert as _brainbert  # noqa: F401
 from . import brainjepa as _brainjepa  # noqa: F401
@@ -64,4 +65,9 @@ from . import universal_brain as _universal_brain  # noqa: F401
 from .base import BaseBrainModelConfig as BaseBrainModelConfig
 from .base import BaseModelConfig as BaseModelConfig  # used for configs
 from .base import BrainModelBuildContext as BrainModelBuildContext
+from .biocodec_downstream import BioCodecDownstream as BioCodecDownstream
+from .pretrained_converters import CONVERTERS as CONVERTERS
+from .pretrained_converters import (
+    load_pretrained_with_converter as load_pretrained_with_converter,
+)
 from .simpleconv import SimpleConvTimeAgg as SimpleConvTimeAgg

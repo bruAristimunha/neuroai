@@ -1,0 +1,68 @@
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+# All rights reserved.
+#
+# This source code is licensed under the license found in the
+# LICENSE file in the root directory of this source tree.
+
+# CTC phoneme-sequence decoding from intracortical speech arrays
+# (Brain-to-Text '24, Willett2023SpeechB2t24, NEMAR nm001430).
+
+data:
+  study:
+    source:
+      name: Willett2023SpeechB2t24
+    split:
+      name: SklearnSplit
+      split_by: session
+      valid_split_ratio: 0.1
+      test_split_ratio: 0.1
+      valid_random_state: 33
+      test_random_state: 33
+  neuro:
+    =replace=: true
+    name: IeegExtractor
+    frequency: 50.0
+    filter: null
+    notch_filter: null
+    baseline: null
+    scaler: StandardScaler
+    clamp: null
+    channel_order: per_recording
+    store_dtype: float16
+    infra:
+      cluster: !!python/name:neuralbench.config_manager.CLUSTER
+      folder: !!python/name:neuralbench.config_manager.CACHE_DIR
+      keep_in_ram: true
+      slurm_partition: !!python/name:neuralbench.config_manager.SLURM_CPU_PARTITION
+      slurm_account: !!python/name:neuralbench.config_manager.SLURM_ACCOUNT
+      slurm_qos: !!python/name:neuralbench.config_manager.SLURM_CPU_QOS
+      timeout_min: 180
+      gpus_per_node: 0
+      cpus_per_task: 10
+      min_samples_per_job: 8
+  target:
+    =replace=: true
+    name: SequenceLabelEncoder
+    event_types: Phoneme
+    event_field: code
+    allow_missing: true
+    max_length: 64
+    pad_value: 40
+  trigger_event_type: Sentence
+  start: 0.0
+  duration: 5.0
+  drop_incomplete: true
+  summary_columns: [text]
+output_per_time_step: true
+brain_model_output_size: 41
+trainer_config.monitor: val/CER
+trainer_config.mode: min
+loss:
+  name: CTCLoss
+  kwargs:
+    blank: 40
+    zero_infinity: true
+metrics:
+  - name: CharacterErrorRates
+    log_name: CER
+    blank_idx: 40

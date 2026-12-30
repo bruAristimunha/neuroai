@@ -152,18 +152,69 @@ class DeviceSegmentDataset(ns.SegmentDataset):
                 # count_nonzero: no bool copy
                 kept = [i for i, v in enumerate(values) if v.count_nonzero()]
                 if len(kept) == size:
-                    data[keys[key]] = extractor.collate(outputs)[key]
+                    collated_all = extractor.collate(outputs)
+                    for k, t in collated_all.items():
+                        field_key = keys.get(k, f"{name}.{k}" if k else name)
+                        packed = dataloader.pack(
+                            ns.dataloader.Batch(data={field_key: t}, segments=segments)
+                        )
+                        data.update(packed.data)
+                        rows.update(packed.rows)
                     continue
                 if values[0].ndim >= 1:
                     # an all-zero row of each shape: padded as in the whole batch
                     zeros = {values[i].shape: i for i in range(size) if i not in kept}
                     idx = [*kept, *zeros.values()]
-                    x = extractor.collate({key: [values[i] for i in idx]})[key]
-                    if not x[len(kept) :].count_nonzero():  # zero rows stay zeros
+                    collated_sub = extractor.collate({key: [values[i] for i in idx]})
+                    x = collated_sub[key]
+                    extra_keys = [k for k in collated_sub if k != key]
+                    if not x[len(kept) :].count_nonzero() and (  # zero rows stay zeros
+                        not extra_keys
+                        or isinstance(transform, ns.extractors.batch_transforms.Padding)
+                    ):
                         data[keys[key]] = x[: len(kept)]
                         rows[keys[key]] = torch.tensor(kept, dtype=torch.long)
+                        if extra_keys and isinstance(
+                            transform, ns.extractors.batch_transforms.Padding
+                        ):
+                            target_len = (
+                                max(t.shape[transform.dim] for t in values)
+                                if transform.length == "max"
+                                else transform.length
+                            )
+                            if "mask" in extra_keys:
+                                mask_rows = []
+                                for t in values:
+                                    orig = min(t.shape[transform.dim], target_len)
+                                    m = torch.zeros(
+                                        target_len, dtype=torch.bool, device=t.device
+                                    )
+                                    m[:orig] = True
+                                    mask_rows.append(m)
+                                mask_field = keys.get("mask", f"{name}.mask")
+                                packed_m = dataloader.pack(
+                                    ns.dataloader.Batch(
+                                        data={mask_field: torch.stack(mask_rows)},
+                                        segments=segments,
+                                    )
+                                )
+                                data.update(packed_m.data)
+                                rows.update(packed_m.rows)
+                            if "lengths" in extra_keys:
+                                len_field = keys.get("lengths", f"{name}.lengths")
+                                data[len_field] = torch.tensor(
+                                    [
+                                        min(t.shape[transform.dim], target_len)
+                                        for t in values
+                                    ],
+                                    dtype=torch.long,
+                                    device=values[0].device,
+                                )
                         continue
-            collated = {keys[k]: t for k, t in extractor.collate(outputs).items()}
+            collated = {
+                keys.get(k, f"{name}.{k}" if k else name): t
+                for k, t in extractor.collate(outputs).items()
+            }
             packed = dataloader.pack(
                 ns.dataloader.Batch(data=collated, segments=segments)
             )

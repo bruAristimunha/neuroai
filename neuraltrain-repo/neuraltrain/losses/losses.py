@@ -356,3 +356,215 @@ class MultiLoss(nn.Module):
             loss_values["total"] += self.weights[name] * loss_values[name]
 
         return loss_values
+
+
+class GeneralizedDiceLoss(nn.Module):
+    """Generalized Dice loss for imbalanced event/segmentation masks (Sudre et al., 2017).
+
+    Supports both logits (``input_is_logits=True``) and ReLU-nonnegative scores /
+    probabilities (``input_is_logits=False``, matching ``SUMO`` ``(B, 2, T)`` outputs).
+
+    Parameters
+    ----------
+    smooth : float
+        Laplace smoothing constant added to numerator and denominator.
+    input_is_logits : bool
+        If True, apply softmax (multi-class) or sigmoid (single-channel) to predictions.
+        If False, clamp predictions >= 0 and normalize across channels when multi-class.
+    """
+
+    def __init__(self, smooth: float = 1e-5, input_is_logits: bool = False) -> None:
+        super().__init__()
+        self.smooth = smooth
+        self.input_is_logits = input_is_logits
+
+    def forward(self, preds: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+        if preds.ndim < 2:
+            preds = preds.unsqueeze(0)
+        if target.ndim < 2:
+            target = target.unsqueeze(0)
+
+        if preds.ndim == 2 or (preds.ndim >= 3 and preds.shape[1] == 1):
+            p = preds.float()
+            probs = torch.sigmoid(p) if self.input_is_logits else p.clamp(0.0, 1.0)
+            probs = probs.reshape(probs.shape[0], 1, -1)
+            t = target.float().reshape(probs.shape[0], 1, -1)
+            valid = (t >= 0) & ~torch.isnan(t)
+            probs = torch.where(valid, probs, torch.zeros_like(probs))
+            t = torch.where(valid, t, torch.zeros_like(t))
+            inter = (probs * t).sum()
+            union = (probs + t).sum()
+            return 1.0 - (2.0 * inter + self.smooth) / (union + self.smooth)
+
+        n_classes = preds.shape[1]
+        p = preds.float()
+        if self.input_is_logits:
+            probs = F.softmax(p, dim=1)
+        else:
+            p = p.clamp(min=0.0)
+            denom = p.sum(dim=1, keepdim=True)
+            probs = torch.where(
+                denom > 0,
+                p / denom.clamp(min=1e-12),
+                torch.zeros_like(p),
+            )
+
+        probs = probs.flatten(2)  # (B, C, N)
+        if target.shape == preds.shape:
+            t_oh = target.float().flatten(2)
+            valid = ~torch.isnan(t_oh) & (t_oh >= 0)
+            probs = torch.where(valid, probs, torch.zeros_like(probs))
+            t_oh = torch.where(valid, t_oh, torch.zeros_like(t_oh))
+        else:
+            t_idx = target
+            if t_idx.ndim == 3 and t_idx.shape[1] == 1:
+                t_idx = t_idx.squeeze(1)
+            t_flat = t_idx.reshape(probs.shape[0], -1).long()
+            valid_1d = t_flat >= 0
+            t_oh = (
+                F.one_hot(t_flat.clamp(min=0), num_classes=n_classes)
+                .movedim(-1, 1)
+                .float()
+            )
+            valid_mask = valid_1d.unsqueeze(1).expand_as(t_oh)
+            probs = torch.where(valid_mask, probs, torch.zeros_like(probs))
+            t_oh = torch.where(valid_mask, t_oh, torch.zeros_like(t_oh))
+
+        target_sum = t_oh.sum(dim=(0, 2))
+        weights = 1.0 / (target_sum.pow(2) + self.smooth)
+        inter = (weights * (probs * t_oh).sum(dim=(0, 2))).sum()
+        union = (weights * (probs + t_oh).sum(dim=(0, 2))).sum()
+        return 1.0 - (2.0 * inter + self.smooth) / (union + self.smooth)
+
+
+class MaskedBCEWithLogitsLoss(nn.Module):
+    """Binary cross-entropy with logits ignoring masked/unscored positions.
+
+    Parameters
+    ----------
+    ignore_index : float
+        Target sentinel value (e.g. ``-1.0``) excluded from loss computation.
+    pos_weight : float or None
+        Optional positive class weight forwarded to ``binary_cross_entropy_with_logits``.
+    """
+
+    def __init__(
+        self, ignore_index: float = -1.0, pos_weight: float | None = None
+    ) -> None:
+        super().__init__()
+        self.ignore_index = ignore_index
+        self.pos_weight = pos_weight
+
+    def forward(self, preds: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+        if preds.ndim == 3 and preds.shape[1] == 1 and target.ndim == 2:
+            preds = preds.squeeze(1)
+        elif target.ndim == 3 and target.shape[1] == 1 and preds.ndim == 2:
+            target = target.squeeze(1)
+        valid = ~torch.isnan(target) & (target != self.ignore_index)
+        if not valid.any():
+            return preds.sum() * 0.0
+        pw = (
+            torch.tensor(self.pos_weight, dtype=torch.float32, device=preds.device)
+            if self.pos_weight is not None
+            else None
+        )
+        return F.binary_cross_entropy_with_logits(
+            preds[valid].float(),
+            target[valid].float(),
+            pos_weight=pw,
+            reduction="mean",
+        )
+
+
+class SupervisedContrastiveLoss(nn.Module):
+    """Supervised contrastive (SupCon) InfoNCE loss over normalized embeddings.
+
+    Parameters
+    ----------
+    temperature : float
+        Softmax temperature dividing cosine similarities.
+    """
+
+    def __init__(self, temperature: float = 0.07) -> None:
+        super().__init__()
+        self.temperature = temperature
+
+    def forward(self, embeddings: torch.Tensor, labels: torch.Tensor) -> torch.Tensor:
+        if embeddings.ndim == 3:
+            b, v, d = embeddings.shape
+            embeddings = embeddings.reshape(b * v, d)
+            if labels.ndim == 1 and labels.shape[0] == b:
+                labels = labels.repeat_interleave(v)
+        labels = labels.reshape(-1)
+        z = F.normalize(embeddings.float(), dim=-1)
+        n = z.shape[0]
+        if n < 2:
+            return embeddings.sum() * 0.0
+
+        sim = (z @ z.T) / self.temperature
+        self_mask = torch.eye(n, dtype=torch.bool, device=z.device)
+        pos_mask = (labels[:, None] == labels[None, :]) & ~self_mask
+        pos_count = pos_mask.sum(dim=1)
+        has_pos = pos_count > 0
+        if not has_pos.any():
+            return embeddings.sum() * 0.0
+
+        sim_masked = sim.masked_fill(self_mask, float("-inf"))
+        log_prob = sim - torch.logsumexp(sim_masked, dim=1, keepdim=True)
+        mean_log_prob_pos = (pos_mask[has_pos] * log_prob[has_pos]).sum(
+            dim=1
+        ) / pos_count[has_pos]
+        return -mean_log_prob_pos.mean()
+
+
+class SubjectLevelCrossEntropyLoss(nn.Module):
+    """Combined sample-level and subject-aggregated cross-entropy loss (``LEAD``).
+
+    Parameters
+    ----------
+    alpha : float
+        Weight on sample-level cross-entropy.
+    beta : float
+        Weight on subject-level cross-entropy (applied when ``subject_ids`` is given).
+    label_smoothing : float
+        Label smoothing forwarded to ``F.cross_entropy``.
+    """
+
+    def __init__(
+        self,
+        alpha: float = 0.5,
+        beta: float = 0.5,
+        label_smoothing: float = 0.0,
+    ) -> None:
+        super().__init__()
+        self.alpha = alpha
+        self.beta = beta
+        self.label_smoothing = label_smoothing
+
+    def forward(
+        self,
+        logits: torch.Tensor,
+        targets: torch.Tensor,
+        subject_ids: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        targets_long = targets.long()
+        sample_ce = F.cross_entropy(
+            logits, targets_long, label_smoothing=self.label_smoothing
+        )
+        if subject_ids is None:
+            return sample_ce
+
+        sids = subject_ids.reshape(-1)
+        unique_sids = torch.unique(sids)
+        subj_logits: list[torch.Tensor] = []
+        subj_targets: list[torch.Tensor] = []
+        for sid in unique_sids:
+            mask = sids == sid
+            subj_logits.append(logits[mask].mean(dim=0))
+            subj_targets.append(torch.mode(targets_long[mask]).values)
+        subj_ce = F.cross_entropy(
+            torch.stack(subj_logits, dim=0),
+            torch.stack(subj_targets, dim=0),
+            label_smoothing=self.label_smoothing,
+        )
+        return self.alpha * sample_ce + self.beta * subj_ce

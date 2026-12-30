@@ -28,6 +28,7 @@ cross-entropy for categorical targets (e.g. those produced by ``LabelEncoder``).
 """
 
 import dataclasses
+import inspect
 import logging
 import typing as tp
 
@@ -35,7 +36,11 @@ import pydantic
 import torch
 from torch import nn
 
-from neuraltrain.models.base import BaseModelConfig
+from neuraltrain.models.base import (
+    BaseBrainModelConfig,
+    BaseModelConfig,
+    BrainModelBuildContext,
+)
 from neuraltrain.models.transformer import TitanTransformer
 
 from .masking import MaskingPlan, MaskingStrategy, RandomMask
@@ -796,3 +801,117 @@ class PretrainedModule(nn.Module):
             [self.mask_tokens[modality].expand(n, -1) for modality, n in lengths.items()]
         )
         return self._left_unpack(encoded_visible, visible, mask_tokens)
+
+
+class ExternalEncoderPretrainAdapter(nn.Module):
+    """Wrap any :class:`BaseBrainModelConfig` or ``nn.Module`` encoder for SSL pretraining.
+
+    Normalizes heterogeneous encoder outputs (``(B, D)``, ``(B, N, D)``, or
+    ``(B, C, N, D)``) into a canonical ``(B, N_tok, encoder_dim)`` token sequence
+    and exposes :meth:`encode` returning ``NamedTensor`` streams compatible with
+    :class:`PretrainedModule`.
+    """
+
+    def __init__(
+        self,
+        encoder: BaseBrainModelConfig | nn.Module,
+        *,
+        feature_specs: dict[str, FeatureSpec] | None = None,
+        modality: str = "neuro",
+        encoder_dim: int | None = None,
+    ) -> None:
+        super().__init__()
+        self.modality = modality
+        self.feature_specs = feature_specs or {}
+        self.encoder_dim = encoder_dim
+
+        shape: tuple[int, ...] | None = None
+        if modality in self.feature_specs:
+            shape = self.feature_specs[modality].shape
+
+        if isinstance(encoder, BaseBrainModelConfig):
+            if modality not in self.feature_specs:
+                raise ValueError(
+                    f"ExternalEncoderPretrainAdapter requires feature_specs[{modality!r}] "
+                    "to build a BaseBrainModelConfig."
+                )
+            spec = self.feature_specs[modality]
+            if spec.shape is None or len(spec.shape) < 2:
+                raise ValueError(
+                    f"ExternalEncoderPretrainAdapter requires a >=2D shape for "
+                    f"{modality!r}, got {spec.shape}."
+                )
+            ctx = BrainModelBuildContext(
+                n_spatial_locations=int(spec.shape[0]),
+                n_temporal_samples=int(spec.shape[1]),
+                n_outputs=None,
+                frequency=spec.frequency,
+            )
+            self.encoder: nn.Module = encoder.build_from_context(ctx)
+        else:
+            self.encoder = encoder
+
+        self.proj: nn.Module = nn.Identity()
+        if encoder_dim is not None:
+            if shape is not None and len(shape) >= 2:
+                was_training = self.encoder.training
+                self.encoder.eval()
+                try:
+                    with torch.no_grad():
+                        dummy = torch.zeros(1, *shape)
+                        sample_out = self._to_token_sequence(self.encoder(dummy))
+                finally:
+                    self.encoder.train(was_training)
+                out_dim = int(sample_out.shape[-1])
+                if out_dim != encoder_dim:
+                    self.proj = nn.Linear(out_dim, encoder_dim)
+            else:
+                self.proj = nn.LazyLinear(encoder_dim)
+
+    @staticmethod
+    def _to_token_sequence(out: tp.Any) -> torch.Tensor:
+        if isinstance(out, dict):
+            for key in ("tokens", "features", "embedding"):
+                if key in out and out[key] is not None:
+                    out = out[key]
+                    break
+        if not isinstance(out, torch.Tensor):
+            raise TypeError(
+                f"Expected Tensor output from external encoder, got {type(out).__name__}."
+            )
+        if out.ndim == 2:
+            return out.unsqueeze(1)
+        if out.ndim == 3:
+            return out
+        if out.ndim == 4:
+            return out.flatten(1, 2)
+        raise ValueError(
+            f"Expected 2D/3D/4D encoder output, got shape {tuple(out.shape)}."
+        )
+
+    def _filter_kwargs(self, kwargs: dict[str, tp.Any]) -> dict[str, tp.Any]:
+        if not kwargs:
+            return {}
+        sig = inspect.signature(self.encoder.forward)
+        if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()):
+            return kwargs
+        return {k: v for k, v in kwargs.items() if k in sig.parameters}
+
+    def forward(self, x: torch.Tensor, **kwargs: tp.Any) -> torch.Tensor:
+        filtered = self._filter_kwargs(kwargs)
+        out = self.encoder(x, **filtered)
+        tokens = self._to_token_sequence(out)
+        return tp.cast(torch.Tensor, self.proj(tokens))
+
+    @torch.no_grad()
+    def encode(self, batch: tp.Any) -> dict[str, NamedTensor]:
+        data = batch.data if hasattr(batch, "data") else batch
+        if self.modality not in data:
+            return {}
+        extra: dict[str, tp.Any] = {}
+        if "channel_positions" in data:
+            extra["channel_positions"] = data["channel_positions"]
+        if "subject_id" in data:
+            extra["subject_ids"] = data["subject_id"]
+        tokens = self.forward(data[self.modality], **extra)
+        return {self.modality: NamedTensor(tokens, (BATCH, "token", HIDDEN))}

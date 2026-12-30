@@ -263,6 +263,12 @@ class SegmentDataset(torch.utils.data.Dataset[Batch], SegmentsMixin):
         remove segments which do not contain events for one of the extractors;
         otherwise raise on them, unless that extractor has ``allow_missing``
 
+    joint_batch_transforms : sequence of JointBatchTransform, optional
+        Transforms applied jointly across collated batch tensors (e.g.
+        :class:`~neuralset.extractors.batch_transforms.CutCat` or
+        :class:`~neuralset.extractors.batch_transforms.Mixup`) at the end of
+        :meth:`collate_fn`.
+
     Examples
     --------
     .. code-block:: python
@@ -286,10 +292,12 @@ class SegmentDataset(torch.utils.data.Dataset[Batch], SegmentsMixin):
         segments: ns.segments.SegmentList,
         *,
         remove_incomplete_segments: bool = False,
+        joint_batch_transforms: tp.Sequence[batch_transforms.JointBatchTransform] = (),
     ) -> None:
         super().__init__(segments=segments)
         self.extractors = validate_extractors(extractors)
         self.remove_incomplete_segments = remove_incomplete_segments
+        self.joint_batch_transforms = tuple(joint_batch_transforms)
         self.segments = _remove_incomplete_segments(
             segments, extractors, remove_incomplete_segments
         )
@@ -319,6 +327,8 @@ class SegmentDataset(torch.utils.data.Dataset[Batch], SegmentsMixin):
             except ValueError as e:
                 raise ValueError(f"Failed to collate {name!r}: {e}") from e
             data.update(_flatten_output(name, collated))
+        for transform in self.joint_batch_transforms:
+            data = transform(data)
         segments = ns.segments.SegmentList.concatenate([b.segments for b in batches])
         return Batch(data=data, segments=segments)
 
@@ -420,6 +430,7 @@ class SegmentDataset(torch.utils.data.Dataset[Batch], SegmentsMixin):
             segments=self.segments[idx],
             # TODO this should be done in the dataset builder
             remove_incomplete_segments=self.remove_incomplete_segments,
+            joint_batch_transforms=self.joint_batch_transforms,
         )
 
 
@@ -456,6 +467,12 @@ class Segmenter(base.Step):
         remove events of types neither read by the extractors nor triggers before
         creating the segments.
 
+    joint_batch_transforms : sequence of JointBatchTransform, optional
+        Transforms applied jointly across collated batch tensors (e.g.
+        :class:`~neuralset.extractors.batch_transforms.CutCat` or
+        :class:`~neuralset.extractors.batch_transforms.Mixup`) at the end of
+        :meth:`collate_fn`.
+
     Examples
     --------
     .. code-block:: python
@@ -487,6 +504,7 @@ class Segmenter(base.Step):
     # dataset
     drop_incomplete: bool = False
     drop_unused_events: bool = True
+    joint_batch_transforms: tp.Sequence[batch_transforms.JointBatchTransform] = ()
     model_config = pydantic.ConfigDict(extra="forbid")
 
     def _run(self, events: pd.DataFrame) -> SegmentDataset:
@@ -522,6 +540,7 @@ class Segmenter(base.Step):
             extractors=self.extractors,
             segments=segments,
             remove_incomplete_segments=False,
+            joint_batch_transforms=self.joint_batch_transforms,
         )
 
     def _windows(

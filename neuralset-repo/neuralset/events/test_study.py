@@ -357,10 +357,23 @@ def test_timeline_dict_auto_columns(tmp_path: Path) -> None:
         _build_simple(tmp_path, _timelines=rest, _event_condition="active")
 
 
+class _PartialInfoStudy(base.Study):
+    """Partial StudyInfo without num_timelines (defaults to 0)."""
+
+    _info: tp.ClassVar[base.StudyInfo] = base.StudyInfo(event_types_in_query=("Motor",))
+
+    def iter_timelines(self) -> tp.Iterator[dict[str, tp.Any]]:
+        yield {"subject": "01"}
+
+    def _load_timeline_events(self, timeline: dict[str, tp.Any]) -> pd.DataFrame:
+        return pd.DataFrame([{"type": "Motor", "start": 0, "duration": 1}])
+
+
 def test_query_allows_partial_download(tmp_path: Path) -> None:
     with pytest.raises(RuntimeError, match="Dataset _PartialStudy is corrupted"):
         _PartialStudy(path=tmp_path)._all_timelines()
     assert _PartialStudy(path=tmp_path, query="subject == '01'")._all_timelines()
+    assert _PartialInfoStudy(path=tmp_path)._all_timelines() == [{"subject": "01"}]
 
 
 def test_study_v2_param(tmp_path: Path) -> None:

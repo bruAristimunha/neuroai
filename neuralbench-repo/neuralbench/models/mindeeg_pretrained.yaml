@@ -1,0 +1,35 @@
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+# All rights reserved.
+#
+# This source code is licensed under the license found in the
+# LICENSE file in the root directory of this source tree.
+
+data:
+  neuro:
+    frequency: 200.0
+    filter:
+      - 0.5
+      - 99.5
+    notch_filter:
+      - 50.0
+      - 60.0
+    baseline: null
+    scaler: StandardScaler
+    scale_factor: null
+    clamp: 15.0
+  channel_positions:
+    n_spatial_dims: 3
+    include_ref_eeg: false
+brain_model_config:
+  =replace=: true
+  name: MINDEEG
+  from_pretrained_name: OrangeJuicy/mind-eeg
+  pretrained_filename: mind-base.safetensors
+  feature_key: tokens
+  kwargs:
+    sfreq: 200.0
+downstream_model_wrapper:
+  aggregation: mean
+  lora_target_modules:
+    - to_qkv
+    - to_out

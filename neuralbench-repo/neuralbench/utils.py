@@ -365,7 +365,14 @@ def compute_class_weights_from_dataset(
         loss_kwargs["pos_weight"] = pos_weight  # For BCEWithLogitsLoss
 
     else:
-        if targets.ndim == 2:
+        if targets.ndim == 3:
+            if targets.shape[1] > 1:
+                y_true = targets.argmax(dim=1).reshape(-1)
+                n_classes = targets.shape[1]
+            else:
+                y_true = targets.squeeze(1).reshape(-1)
+                n_classes = int(y_true.max().item()) + 1
+        elif targets.ndim == 2:
             n_classes = targets.shape[1]
             if n_classes == 1:
                 y_true = targets.squeeze(dim=1)
@@ -374,6 +381,7 @@ def compute_class_weights_from_dataset(
         else:
             y_true = targets
             n_classes = int(y_true.max().item()) + 1
+        y_true = y_true[y_true >= 0]
         observed_classes = np.unique(y_true)
         observed_weights = torch.tensor(
             compute_class_weight(
@@ -414,6 +422,7 @@ class TrainerConfig(ns.BaseModel):
 
     # Hardware
     strategy: str = "auto"
+    find_unused_parameters: bool = False
     precision: str = "32-true"
     float32_matmul_precision: tp.Literal["highest", "high", "medium"] | None = None
     accelerator: str = "auto"
@@ -439,17 +448,29 @@ class TrainerConfig(ns.BaseModel):
         SLURM environment would otherwise check against ``devices``."""
         if self.float32_matmul_precision is not None:
             torch.set_float32_matmul_precision(self.float32_matmul_precision)
+        resolved_devices = self.devices if devices is None else devices
+        resolved_nodes = self.num_nodes if num_nodes is None else num_nodes
+        if single_process:
+            strategy = "auto"
+        elif (
+            self.find_unused_parameters
+            and self.strategy in ("auto", "ddp")
+            and (resolved_devices > 1 or resolved_nodes > 1)
+        ):
+            strategy = "ddp_find_unused_parameters_true"
+        else:
+            strategy = self.strategy
         extra: dict = {}
         if single_process:
             from lightning.fabric.plugins.environments import LightningEnvironment
 
             extra["plugins"] = [LightningEnvironment()]
         return pl.Trainer(
-            strategy="auto" if single_process else self.strategy,
+            strategy=strategy,
             precision=self.precision,  # type: ignore[arg-type]
             accelerator=self.accelerator if accelerator is None else accelerator,
-            devices=self.devices if devices is None else devices,
-            num_nodes=self.num_nodes if num_nodes is None else num_nodes,
+            devices=resolved_devices,
+            num_nodes=resolved_nodes,
             gradient_clip_val=self.gradient_clip_val,
             limit_train_batches=self.limit_train_batches,
             limit_val_batches=self.limit_val_batches,

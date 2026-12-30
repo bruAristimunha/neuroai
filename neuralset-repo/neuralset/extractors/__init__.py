@@ -17,7 +17,23 @@ from .audio import (
 )
 from .base import BaseExtractor as BaseExtractor
 from .base import BaseStatic as BaseStatic
-from .base import EventDetector, EventField, LabelEncoder, Pulse
+from .base import (
+    EventDetector,
+    EventField,
+    EventMaskExtractor,
+    LabelEncoder,
+    Pulse,
+)
+from .batch_transforms import (
+    BatchTransform,
+    ChannelKill,
+    CutCat,
+    JointBatchTransform,
+    Mixup,
+    PhaseJitter,
+    RandomBandStop,
+    TemporalJitter,
+)
 from .channels import (
     ChannelFeatures,
     ChannelPositions,
@@ -48,6 +64,7 @@ from .meta import (
 from .neuro import (
     DYNAMIC_ROIS,
     AtlasProjector,
+    BandFeatureExtractor,
     BaseFmriProjector,
     BaseReference,
     BipolarReference,
@@ -55,6 +72,7 @@ from .neuro import (
     CiftiProjector,
     CommonAverageReference,
     EcgExtractor,
+    EegBandFeatures,
     EegExtractor,
     EegSpectrogram,
     EmgExtractor,
@@ -70,10 +88,12 @@ from .neuro import (
     MegSpectrogram,
     MneRaw,
     PairedFnirsExtractor,
+    PsgExtractor,
     RawTransform,
     SampleTimes,
     SpikesExtractor,
     SurfaceProjector,
+    Whitening,
 )
 from .omni import QwenOmni
 from .steps.fmri import FmriPipeline

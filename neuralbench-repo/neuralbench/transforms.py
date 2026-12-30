@@ -17,6 +17,7 @@ import pydantic
 import torch
 from sklearn.cluster import KMeans
 from sklearn.model_selection import train_test_split
+from torch import nn
 
 import neuralset as ns
 from neuralset.events import etypes as _etypes
@@ -1363,6 +1364,7 @@ def with_channel_subset(dataset: ns.SegmentDataset) -> ns.SegmentDataset:
         event_types=neuro.event_types,
         ch_names=ch_names,
         remove_incomplete_segments=dataset.remove_incomplete_segments,
+        joint_batch_transforms=dataset.joint_batch_transforms,
     )
     LOGGER.info(
         "ChannelSubset(n=%d) keeps up to %d channels of %d recordings: %s",
@@ -1438,9 +1440,13 @@ class ChannelSubsetDataset(ns.SegmentDataset):
         event_types: str,
         ch_names: list[str] | None = None,
         remove_incomplete_segments: bool = False,
+        joint_batch_transforms: tp.Sequence[bt.JointBatchTransform] = (),
     ) -> None:
         super().__init__(
-            extractors, segments, remove_incomplete_segments=remove_incomplete_segments
+            extractors,
+            segments,
+            remove_incomplete_segments=remove_incomplete_segments,
+            joint_batch_transforms=joint_batch_transforms,
         )
         self.kept = kept
         self.event_types = event_types  # of the neuro events
@@ -1458,6 +1464,10 @@ class ChannelSubsetDataset(ns.SegmentDataset):
         for key, fill in CHANNEL_FIELDS.items():
             if key in data:
                 data[key] = self._subset(data[key], batch.segments, fill)
+        if "neuro.ch_mask" in data:
+            data["neuro.ch_mask"] = self._subset(
+                data["neuro.ch_mask"], batch.segments, False
+            )
         return ns.dataloader.Batch(data=data, segments=batch.segments)
 
     def _subset(
@@ -1480,6 +1490,7 @@ class ChannelSubsetDataset(ns.SegmentDataset):
             event_types=self.event_types,
             ch_names=self.ch_names,
             remove_incomplete_segments=self.remove_incomplete_segments,
+            joint_batch_transforms=self.joint_batch_transforms,
         )
 
 
@@ -1626,3 +1637,116 @@ def _grayordinate_positions(
             surface: tp.Any = nib.load(_fetch_atlas_file(url, fname))
             xyz[rows] = surface.agg_data("NIFTI_INTENT_POINTSET")[model.vertex]
     return xyz
+
+
+class CspProjectedModel(nn.Module):
+    """Wraps *model* with a frozen 1x1 CSP spatial projection ``nn.Conv1d``."""
+
+    def __init__(self, spatial_projection: nn.Conv1d, model: nn.Module) -> None:
+        super().__init__()
+        self.spatial_projection = spatial_projection
+        self.model = model
+
+    def __getattr__(self, name: str) -> tp.Any:
+        try:
+            return super().__getattr__(name)
+        except AttributeError:
+            modules = self.__dict__.get("_modules", {})
+            if name != "model" and "model" in modules:
+                return getattr(modules["model"], name)
+            raise
+
+    def forward(self, *args: tp.Any, **kwargs: tp.Any) -> tp.Any:
+        if args:
+            x, *rest = args
+            return self.model(self.spatial_projection(x), *rest, **kwargs)
+        first_key = next(iter(kwargs))
+        x = self.spatial_projection(kwargs[first_key])
+        return self.model(**(kwargs | {first_key: x}))
+
+
+class CspSpatialProjection(ns.BaseModel):
+    """Train-fold-only supervised MNE CSP spatial projection into a frozen ``nn.Conv1d``.
+
+    Fits ``mne.decoding.CSP(n_components=..., transform_into="csp_space")`` strictly
+    on ``(X_train, y_train)`` from the training split (never reading validation or
+    test data) and materializes the learned spatial filters ``filters_[:n_components]``
+    as a frozen ``nn.Conv1d(in_channels, n_components, kernel_size=1, bias=False)``.
+    """
+
+    n_components: int = pydantic.Field(16, ge=1)
+    reg: str | float | None = "ledoit_wolf"
+    norm_trace: bool = False
+    cov_est: tp.Literal["concat", "epoch"] = "concat"
+    component_order: tp.Literal["mutual_info", "alternate"] = "mutual_info"
+    rank: dict[str, int] | str | None = None
+
+    def fit_layer(
+        self,
+        X_train: torch.Tensor | np.ndarray,
+        y_train: torch.Tensor | np.ndarray,
+    ) -> nn.Conv1d:
+        """Fit CSP on ``(X_train, y_train)`` and return a frozen ``nn.Conv1d``."""
+        x_np = (
+            X_train.detach().cpu().numpy()
+            if isinstance(X_train, torch.Tensor)
+            else np.asarray(X_train)
+        ).astype(np.float64, copy=False)
+        if x_np.ndim != 3:
+            raise ValueError(
+                f"CspSpatialProjection expects 3D (N, C, T) neuro tensors, got shape {x_np.shape}."
+            )
+        y_np = (
+            y_train.detach().cpu().numpy()
+            if isinstance(y_train, torch.Tensor)
+            else np.asarray(y_train)
+        )
+        if y_np.ndim == 2:
+            y_np = y_np.argmax(axis=1) if y_np.shape[1] > 1 else y_np.squeeze(1)
+        elif y_np.ndim != 1:
+            raise ValueError(
+                f"CspSpatialProjection expects 1D or 2D class targets, got shape {y_np.shape}."
+            )
+        if len(x_np) != len(y_np):
+            raise ValueError(
+                f"X_train ({len(x_np)}) and y_train ({len(y_np)}) length mismatch."
+            )
+        n_channels = x_np.shape[1]
+        if self.n_components > n_channels:
+            raise ValueError(
+                f"CspSpatialProjection n_components={self.n_components} exceeds "
+                f"n_channels={n_channels}."
+            )
+        csp = mne.decoding.CSP(
+            n_components=self.n_components,
+            reg=self.reg,
+            log=None,
+            cov_est=self.cov_est,
+            transform_into="csp_space",
+            norm_trace=self.norm_trace,
+            rank=self.rank,
+            component_order=self.component_order,
+        )
+        with mne.utils.use_log_level("WARNING"):
+            csp.fit(x_np, y_np)
+        filters = np.asarray(csp.filters_[: self.n_components], dtype=np.float32)
+        layer = nn.Conv1d(
+            in_channels=n_channels,
+            out_channels=self.n_components,
+            kernel_size=1,
+            bias=False,
+        )
+        with torch.no_grad():
+            layer.weight.zero_()
+            n_fit = filters.shape[0]
+            if n_fit < self.n_components:
+                LOGGER.warning(
+                    "CspSpatialProjection fitted %d/%d components (rank-deficient data); "
+                    "zero-padding remaining %d channels.",
+                    n_fit,
+                    self.n_components,
+                    self.n_components - n_fit,
+                )
+            layer.weight[:n_fit].copy_(torch.from_numpy(filters).unsqueeze(-1))
+        layer.weight.requires_grad_(False)
+        return layer

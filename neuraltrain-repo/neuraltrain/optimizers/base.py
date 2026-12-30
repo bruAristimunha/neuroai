@@ -8,15 +8,45 @@
 
 import inspect
 import math
+import re
 import typing as tp
 
 import exca
 import pydantic
 import torch
+from torch import nn
 from torch.optim.lr_scheduler import LRScheduler
 from torch.optim.optimizer import Optimizer
 
 from neuraltrain.utils import all_subclasses
+
+_LAYER_INDEX_RE = re.compile(
+    r"(?:^|\.)(?:blocks|layers|encoder|h|stages|resblocks)\.(\d+)(?:\.|$)"
+)
+
+
+def _matches_head(name: str, patterns: tuple[str, ...]) -> bool:
+    segments = name.split(".")
+    for pat in patterns:
+        if "." in pat:
+            if f".{pat}." in f".{name}." or name.startswith(f"{pat}."):
+                return True
+        elif pat in segments:
+            return True
+    return False
+
+
+def _matches_no_weight_decay(name: str, patterns: tuple[str, ...]) -> bool:
+    segments = name.split(".")
+    lower_name = name.lower()
+    for pat in patterns:
+        if len(pat) <= 2 or pat == "bias":
+            if pat in segments:
+                return True
+        elif pat in segments or pat.lower() in lower_name:
+            return True
+    return False
+
 
 TORCH_OPTIMIZER_NAMES = {
     cls.__name__: cls for cls in all_subclasses(Optimizer) if cls.__name__ != "NewCls"
@@ -188,17 +218,141 @@ class LightningOptimizer(BaseOptimizer):
     interval: tp.Literal["step", "epoch"] = "step"
     warmup_steps: pydantic.NonNegativeInt = 0
     warmup_start: float = pydantic.Field(1 / 25, gt=0, le=1)
+    layer_decay: float | None = pydantic.Field(default=None, gt=0.0, le=1.0)
+    head_lr_multiplier: float = pydantic.Field(default=1.0, gt=0.0)
+    head_param_patterns: tuple[str, ...] = ("final_layer", "head", "classifier", "probe")
+    no_weight_decay_patterns: tuple[str, ...] = ()
+
+    def build_param_groups(
+        self,
+        params: nn.Module
+        | tp.Iterable[torch.Tensor]
+        | tp.Iterable[tuple[str, torch.Tensor]],
+    ) -> list[dict[str, tp.Any]] | list[torch.Tensor]:
+        """Build optimizer parameter groups supporting layer decay, head LR, and no-WD."""
+        named_params: list[tuple[str, torch.Tensor]] | None = None
+        module: nn.Module | None = None
+
+        if isinstance(params, nn.Module):
+            module = params
+            seen: set[int] = set()
+            named_params = []
+            for pname, mod_param in params.named_parameters():
+                if mod_param.requires_grad and id(mod_param) not in seen:
+                    seen.add(id(mod_param))
+                    named_params.append((pname, mod_param))
+        else:
+            items = list(params)
+            if not items:
+                return []
+            if isinstance(items[0], dict):
+                return tp.cast(list[dict[str, tp.Any]], items)
+            if isinstance(items[0], tuple) and len(items[0]) == 2:
+                seen = set()
+                named_params = []
+                for pname, pair_param in tp.cast(list[tuple[str, torch.Tensor]], items):
+                    if pair_param.requires_grad and id(pair_param) not in seen:
+                        seen.add(id(pair_param))
+                        named_params.append((pname, pair_param))
+            else:
+                return tp.cast(list[torch.Tensor], items)
+
+        assert named_params is not None
+        if (
+            self.layer_decay is None
+            and self.head_lr_multiplier == 1.0
+            and not self.no_weight_decay_patterns
+        ):
+            return [param for _, param in named_params]
+
+        num_layers = 1
+        custom_layer_id: tp.Callable[[str], int] | None = None
+        if self.layer_decay is not None:
+            if (
+                module is not None
+                and callable(getattr(module, "get_num_layers", None))
+                and callable(getattr(module, "get_layer_id", None))
+            ):
+                num_layers = max(1, int(module.get_num_layers()))  # type: ignore[operator]
+                custom_layer_id = lambda n: int(module.get_layer_id(n))  # type: ignore[operator]
+            else:
+                indices = [
+                    int(m.group(1))
+                    for name, _ in named_params
+                    if not _matches_head(name, self.head_param_patterns)
+                    and (m := _LAYER_INDEX_RE.search(name)) is not None
+                ]
+                if indices:
+                    num_layers = max(indices) + 2
+
+                    def _infer_layer_id(name: str) -> int:
+                        if (m := _LAYER_INDEX_RE.search(name)) is not None:
+                            return int(m.group(1)) + 1
+                        lower = name.lower()
+                        if any(
+                            tok in lower
+                            for tok in (
+                                "pos_embed",
+                                "cls_token",
+                                "patch_embed",
+                                "embed",
+                                "stem",
+                                "tokenizer",
+                            )
+                        ):
+                            return 0
+                        return num_layers - 1
+
+                    custom_layer_id = _infer_layer_id
+                else:
+                    num_layers = 1
+                    custom_layer_id = lambda _n: 1
+
+        base_lr: float | None = getattr(self.optimizer, "lr", None)
+        opt_kwargs = getattr(self.optimizer, "kwargs", {})
+        base_wd: float | None = (
+            opt_kwargs.get("weight_decay", 0.0) if isinstance(opt_kwargs, dict) else None
+        )
+
+        grouped: dict[tuple[float, bool], list[torch.Tensor]] = {}
+        for pname, tensor_param in named_params:
+            is_head = _matches_head(pname, self.head_param_patterns)
+            no_wd = _matches_no_weight_decay(pname, self.no_weight_decay_patterns)
+            if is_head:
+                lr_scale = self.head_lr_multiplier
+            elif self.layer_decay is not None and custom_layer_id is not None:
+                depth = max(0, num_layers - custom_layer_id(pname))
+                lr_scale = float(self.layer_decay**depth)
+            else:
+                lr_scale = 1.0
+            key = (round(lr_scale, 12), no_wd)
+            grouped.setdefault(key, []).append(tensor_param)
+
+        param_groups: list[dict[str, tp.Any]] = []
+        for (lr_scale, no_wd), group_params in grouped.items():
+            group: dict[str, tp.Any] = {"params": group_params}
+            if base_lr is not None:
+                group["lr"] = base_lr * lr_scale
+            if no_wd:
+                group["weight_decay"] = 0.0
+            elif base_wd is not None:
+                group["weight_decay"] = base_wd
+            param_groups.append(group)
+        return param_groups
 
     def build(  # type: ignore[override]
         self,
-        params: tp.Iterable[torch.Tensor],
+        params: nn.Module
+        | tp.Iterable[torch.Tensor]
+        | tp.Iterable[tuple[str, torch.Tensor]],
         monitor: str | None = None,
         **scheduler_build_kwargs: tp.Any,
     ) -> dict[str, tp.Any] | tuple[list[Optimizer], list[dict[str, tp.Any]]]:
         """Lightning's ``{"optimizer", "lr_scheduler"}``, or ``([optimizer],
         [warm-up, scheduler])`` with both. ``monitor``: the logged metric that a
         ``ReduceLROnPlateau`` scheduler steps on, once per epoch."""
-        optimizer = self.optimizer.build(params)
+        built_params = self.build_param_groups(params)
+        optimizer = self.optimizer.build(tp.cast(tp.Iterable[torch.Tensor], built_params))
         schedulers: list[dict[str, tp.Any]] = []
         if self.warmup_steps:
             warmup = torch.optim.lr_scheduler.LinearLR(
@@ -206,7 +360,18 @@ class LightningOptimizer(BaseOptimizer):
             )
             schedulers.append({"scheduler": warmup, "interval": "step"})
         if self.scheduler is not None:
-            scheduler = self.scheduler.build(optimizer, **scheduler_build_kwargs)
+            build_kw = dict(scheduler_build_kwargs)
+            if (
+                self.interval == "epoch"
+                and isinstance(self.scheduler, BaseTorchLRScheduler)
+                and self.scheduler._SCHEDULER_CLASS
+                is torch.optim.lr_scheduler.CosineAnnealingLR
+                and "T_max" not in self.scheduler.kwargs
+                and "T_max" not in build_kw
+                and "max_epochs" in build_kw
+            ):
+                build_kw["T_max"] = max(1, int(build_kw["max_epochs"]))
+            scheduler = self.scheduler.build(optimizer, **build_kw)
             config: dict[str, tp.Any] = {
                 "scheduler": scheduler,
                 "interval": self.interval,

@@ -1122,3 +1122,199 @@ class CharacterErrorRates(torchmetrics.text.CharErrorRate):
         if int(self.total) == 0:
             return torch.zeros_like(self.errors)
         return super().compute() * 100.0
+
+
+def _extract_event_intervals(
+    mask: torch.Tensor, min_samples: int
+) -> list[tuple[int, int]]:
+    """Extract contiguous True intervals ``(start, end)`` from a 1D boolean tensor."""
+    if mask.numel() == 0 or not bool(mask.any()):
+        return []
+    m = mask.to(dtype=torch.int8).cpu()
+    padded = torch.cat(
+        [torch.zeros(1, dtype=torch.int8), m, torch.zeros(1, dtype=torch.int8)]
+    )
+    diff = padded[1:] - padded[:-1]
+    starts = (diff == 1).nonzero(as_tuple=True)[0].tolist()
+    ends = (diff == -1).nonzero(as_tuple=True)[0].tolist()
+    return [
+        (int(s), int(e)) for s, e in zip(starts, ends) if (int(e) - int(s)) >= min_samples
+    ]
+
+
+class EventIoUF1(torchmetrics.Metric):
+    """Event-level F1 score based on 1-to-1 temporal IoU matching.
+
+    Converts dense predictions and targets into contiguous event intervals,
+    matches predicted and ground-truth events in descending IoU order per sample,
+    and averages the resulting F1 across ``iou_thresholds``.
+
+    Supports 1D flattened ``(B*T,)``, 2D ``(B, T)``, and 3D channel-major
+    ``(B, C, T)`` predictions (logits, probabilities, or nonnegative scores).
+    Target positions equal to ``-1`` (or ``NaN``) are ignored.
+    """
+
+    is_differentiable: bool = False
+    higher_is_better: bool = True
+    full_state_update: bool = False
+
+    def __init__(
+        self,
+        threshold: float = 0.5,
+        iou_thresholds: tuple[float, ...] = (0.2,),
+        min_samples: int = 1,
+        from_logits: bool | None = None,
+    ) -> None:
+        super().__init__()
+        if not iou_thresholds:
+            raise ValueError("iou_thresholds must be non-empty.")
+        self.threshold = threshold
+        self.iou_thresholds = tuple(float(t) for t in iou_thresholds)
+        self.min_samples = min_samples
+        self.from_logits = from_logits
+        n_thresh = len(self.iou_thresholds)
+        self.add_state(
+            "tp",
+            default=torch.zeros(n_thresh, dtype=torch.long),
+            dist_reduce_fx="sum",
+        )
+        self.add_state(
+            "fp",
+            default=torch.zeros(n_thresh, dtype=torch.long),
+            dist_reduce_fx="sum",
+        )
+        self.add_state(
+            "fn",
+            default=torch.zeros(n_thresh, dtype=torch.long),
+            dist_reduce_fx="sum",
+        )
+        self.tp: torch.Tensor
+        self.fp: torch.Tensor
+        self.fn: torch.Tensor
+
+    def _to_binary_masks(
+        self, preds: torch.Tensor, target: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        p = preds.detach().float()
+        t = target.detach()
+
+        if p.ndim == 1:
+            p = p.unsqueeze(0)
+        if t.ndim == 1:
+            t = t.unsqueeze(0)
+
+        already_probs = False
+        if p.ndim == 3:
+            if p.shape[1] == 1:
+                p = p.squeeze(1)
+            elif p.shape[1] == 2:
+                if self.from_logits is True:
+                    p = torch.softmax(p, dim=1)[:, 1]
+                    already_probs = True
+                elif self.from_logits is False:
+                    if float((p.sum(dim=1) - 1.0).abs().max()) > 1e-3:
+                        denom = p.sum(dim=1)
+                        p = torch.where(
+                            denom > 0,
+                            p[:, 1] / denom.clamp(min=1e-12),
+                            torch.zeros_like(p[:, 1]),
+                        )
+                    else:
+                        p = p[:, 1]
+                    already_probs = True
+                else:
+                    if bool((p < 0).any()):
+                        p = torch.softmax(p, dim=1)[:, 1]
+                    elif float((p.sum(dim=1) - 1.0).abs().max()) > 1e-3:
+                        denom = p.sum(dim=1)
+                        p = torch.where(
+                            denom > 0,
+                            p[:, 1] / denom.clamp(min=1e-12),
+                            torch.zeros_like(p[:, 1]),
+                        )
+                    else:
+                        p = p[:, 1]
+                    already_probs = True
+            else:
+                if t.ndim == 3 and t.shape == p.shape:
+                    p = p.reshape(-1, p.shape[-1])
+                    t = t.reshape(-1, t.shape[-1])
+                else:
+                    p = (p.argmax(dim=1) > 0).float()
+                    already_probs = True
+
+        if t.ndim == 3:
+            if t.shape[1] == 1:
+                t = t.squeeze(1)
+            elif t.shape[1] == 2:
+                t = t[:, 1]
+            else:
+                t = t.reshape(-1, t.shape[-1])
+
+        if p.shape != t.shape:
+            p = p.reshape_as(t)
+
+        if not already_probs:
+            if self.from_logits is True:
+                p = torch.sigmoid(p)
+            elif self.from_logits is None and (
+                bool((p < 0).any()) or bool((p > 1).any())
+            ):
+                p = torch.sigmoid(p)
+
+        valid = (t != -1) & ~torch.isnan(t.float())
+        pred_mask = (p >= self.threshold) & valid
+        true_mask = (t > 0) & valid
+        return pred_mask, true_mask
+
+    def update(self, preds: torch.Tensor, target: torch.Tensor) -> None:
+        pred_mask, true_mask = self._to_binary_masks(preds, target)
+        batch_size = pred_mask.shape[0]
+        for b in range(batch_size):
+            pred_events = _extract_event_intervals(pred_mask[b], self.min_samples)
+            true_events = _extract_event_intervals(true_mask[b], self.min_samples)
+            n_pred = len(pred_events)
+            n_true = len(true_events)
+            if n_pred == 0 and n_true == 0:
+                continue
+            if n_pred == 0:
+                self.fn += n_true
+                continue
+            if n_true == 0:
+                self.fp += n_pred
+                continue
+
+            pairs: list[tuple[float, int, int]] = []
+            for pi, (ps, pe) in enumerate(pred_events):
+                for ti, (ts, te) in enumerate(true_events):
+                    inter = max(0, min(pe, te) - max(ps, ts))
+                    if inter <= 0:
+                        continue
+                    union = (pe - ps) + (te - ts) - inter
+                    pairs.append((inter / union, pi, ti))
+            pairs.sort(key=lambda item: item[0], reverse=True)
+
+            for idx, iou_thresh in enumerate(self.iou_thresholds):
+                used_pred: set[int] = set()
+                used_true: set[int] = set()
+                matched = 0
+                for iou, pi, ti in pairs:
+                    if iou < iou_thresh:
+                        break
+                    if pi in used_pred or ti in used_true:
+                        continue
+                    used_pred.add(pi)
+                    used_true.add(ti)
+                    matched += 1
+                self.tp[idx] += matched
+                self.fp[idx] += n_pred - matched
+                self.fn[idx] += n_true - matched
+
+    def compute(self) -> torch.Tensor:
+        denom = 2 * self.tp + self.fp + self.fn
+        f1 = torch.where(
+            denom > 0,
+            (2 * self.tp).float() / denom.float(),
+            torch.zeros_like(denom, dtype=torch.float32),
+        )
+        return f1.mean()

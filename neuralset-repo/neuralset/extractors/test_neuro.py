@@ -847,8 +847,15 @@ def test_fnirs(test_data_path: Path) -> None:
     )
     preproc_data = extractor(event, start=start, duration=duration)
     assert preproc_data.shape == (32, sfreq * duration)
+    notch_fnirs = ns.extractors.FnirsExtractor(
+        frequency=sfreq, baseline=None, notch_filter=0.1
+    )
+    assert notch_fnirs(event, start=start, duration=duration).shape == (
+        32,
+        sfreq * duration,
+    )
     with pytest.raises(ValueError, match="does not apply"):
-        ns.extractors.FnirsExtractor(notch_filter=50.0)
+        ns.extractors.FnirsExtractor(apply_proj=True)
 
 
 def test_cache(test_data_path: Path, tmp_path: Path) -> None:
@@ -1007,6 +1014,7 @@ def test_base_meg(tmp_path: Path) -> None:
         "notch_filter",
         "on_filter_too_long",
         "filter_method",
+        "filter_phase",
         "iir_params",
         "event_types",
         "scale_factor",
@@ -1017,6 +1025,9 @@ def test_base_meg(tmp_path: Path) -> None:
         "apply_sss",
         "compensation_grade",
         "whitening",
+        "euclidean_align",
+        "causal_rqn_window_s",
+        "asinh_scale",
         "raw_preprocessing",
     }
 

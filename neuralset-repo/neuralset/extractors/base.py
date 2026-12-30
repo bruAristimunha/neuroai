@@ -359,9 +359,7 @@ class BaseExtractor(base.NamedModel, base._Module):
                 freq = 0.0
                 out[key] = torch.from_numpy(untimed[0])
             else:
-                freq = float(
-                    timed[0].frequency if self.frequency == "native" else self.frequency
-                )
+                freq = self._output_frequency(float(timed[0].frequency))
                 if self.aggregation != "trigger" and freq * _OVERLAP_TOL >= 0.5:
                     msg = f"{freq=} Hz is too high for {self.name}: events overlapping "
                     msg += f"a window by less than {_OVERLAP_TOL}s are dropped, half a "
@@ -382,6 +380,9 @@ class BaseExtractor(base.NamedModel, base._Module):
         if self._effective_frequency is None and "" in self._missing_default:
             self._effective_frequency = self._missing_default[""][1]
         return out
+
+    def _output_frequency(self, timed_frequency: float) -> float:
+        return float(timed_frequency if self.frequency == "native" else self.frequency)
 
     def collate(self, outputs: batch_transforms.Outputs) -> dict[str, torch.Tensor]:
         """Batches the outputs of several segments, as samples by key, along a new
@@ -779,6 +780,91 @@ class EventDetector(BaseExtractor):
             sl = out._overlap_slice(*span)
             if sl is not None:
                 out.data[0, sl] = value
+        yield out
+
+
+class EventMaskExtractor(BaseExtractor):
+    """Dense per-sample binary/ignore mask rasterizing event intervals onto a time grid.
+
+    Parameters
+    ----------
+    event_types : str or tuple of str
+        Event type name(s) to rasterize.
+    event_field : str, optional
+        Event attribute or ``extra`` key checked against ``positive_values`` and
+        ``ignore_values``. When ``None``, every matching event is marked positive.
+    positive_values : tuple, optional
+        Field values marked as ``1``. When ``None`` and ``event_field`` is set,
+        all matching events not in ``ignore_values`` are marked as ``1``.
+    ignore_values : tuple, optional
+        Field values marked as ``unscored_value``.
+    frequency : float, default=100.0
+        Reference sampling frequency in Hz.
+    output_frequency : float, optional
+        Output grid sampling frequency in Hz (e.g. downsampled target grid);
+        defaults to ``frequency``.
+    unscored_value : float, default=-1.0
+        Fill value for samples falling inside ``ignore_values`` intervals.
+    dtype : {"float32", "int64"}, default="float32"
+        Output tensor dtype.
+    allow_missing : bool, default=True
+        If True, segments with no matching events yield all zeros.
+    """
+
+    event_types: str | tuple[str, ...] = "Event"
+    event_field: str | None = None
+    positive_values: tuple[str | int | float | bool, ...] | None = None
+    ignore_values: tuple[str | int | float | bool, ...] | None = None
+    frequency: float = 100.0
+    output_frequency: float | None = None
+    unscored_value: float = -1.0
+    dtype: tp.Literal["float32", "int64"] = "float32"
+    allow_missing: bool = True
+    aggregation: tp.Literal["sum"] = "sum"
+
+    def model_post_init(self, log__: tp.Any) -> None:
+        super().model_post_init(log__)
+        if self.output_frequency is not None and self.output_frequency <= 0.0:
+            raise ValueError(f"output_frequency must be > 0, got {self.output_frequency}")
+
+    def _output_frequency(self, timed_frequency: float) -> float:
+        return float(
+            self.output_frequency if self.output_frequency is not None else self.frequency
+        )
+
+    def _get_timed_arrays(
+        self, events: list[Event], start: float, duration: float
+    ) -> tp.Iterable[TimedArray]:
+        out_freq = self._output_frequency(float(self.frequency))
+        n_samples = max(1, Frequency(out_freq).to_ind(duration))
+        np_dtype: tp.Any = np.float32 if self.dtype == "float32" else np.int64
+        data = np.zeros((1, n_samples), dtype=np_dtype)
+        out = ns.base.TimedArray(data=data, start=start, frequency=out_freq)
+
+        ignore_spans: list[tuple[float, float]] = []
+        pos_spans: list[tuple[float, float]] = []
+        for event in events:
+            span = (event.start, event.duration)
+            if self.event_field is None:
+                pos_spans.append(span)
+                continue
+            try:
+                val = event._get_field_or_extra(self.event_field)
+            except (KeyError, AttributeError):
+                val = None
+            if self.ignore_values is not None and val in self.ignore_values:
+                ignore_spans.append(span)
+            elif self.positive_values is None or val in self.positive_values:
+                pos_spans.append(span)
+
+        for span in pos_spans:
+            sl = out._overlap_slice(*span)
+            if sl is not None:
+                out.data[0, sl] = np_dtype(1)
+        for span in ignore_spans:
+            sl = out._overlap_slice(*span)
+            if sl is not None:
+                out.data[0, sl] = np_dtype(self.unscored_value)
         yield out
 
 

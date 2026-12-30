@@ -1614,6 +1614,46 @@ class Nemar(BaseDownload):
         )
 
 
+class NemarMixin:
+    """Add a NEMAR download to a named study.
+
+    Compose on the left of a neuralfetch BIDS study base so ``_download`` takes
+    precedence::
+
+        import typing as tp
+
+        from neuralfetch import bids, download
+
+        class MyEmgStudy(download.NemarMixin, bids.BidsEmg):
+            dataset_name: tp.ClassVar[str] = "nm000108"
+            dataset_version: tp.ClassVar[str | None] = "1.0.0"
+
+    Declare study-specific overrides as ``ClassVar`` attributes. Set
+    ``dataset_name`` to the NEMAR accession (``nm...``), ``dataset_version`` to
+    pin a release version (``None`` selects the latest release), and optionally
+    override ``download_include`` / ``download_exclude``: dataset-relative globs
+    (see :class:`Nemar`). Release version selection is distinct from the Study's
+    cache ``version`` field. BIDS discovery and event loading are provided by
+    the BIDS base.
+    """
+
+    path: Path
+    dataset_name: tp.ClassVar[str]
+    dataset_version: tp.ClassVar[str | None] = None
+    requirements: tp.ClassVar[tuple[str, ...]] = ("nemar-py>=0.3.1",)
+    download_include: tp.ClassVar[tuple[str, ...]] = ()
+    download_exclude: tp.ClassVar[tuple[str, ...]] = ()
+
+    def _download(self, overwrite: bool = False) -> None:
+        Nemar(
+            study=self.dataset_name,
+            version=self.dataset_version,
+            dset_dir=self.path,
+            include=list(self.download_include),
+            exclude=list(self.download_exclude),
+        ).download(overwrite=overwrite)
+
+
 nemar_cli_msg = """The nemar command-line tool was not found on PATH.
 NemarCli needs nemar-cli and git-annex on PATH and a NEMAR account signed in
 with `nemar login` that can read the dataset (e.g. a private copy shared with it).

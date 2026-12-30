@@ -1,0 +1,56 @@
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+# All rights reserved.
+#
+# This source code is licensed under the license found in the
+# LICENSE file in the root directory of this source tree.
+
+# Multi-epoch sequence-to-sequence sleep staging (E = 20 contiguous 30 s epochs = 600 s)
+# for SeqSleepNet, LSeqSleepNet, SleepTransformer, CoReSleep, MC2SleepNet, SimpleSleepNet,
+# and TinySleepNet.
+
+data:
+  study:
+    source:
+      name: Kemp2000Analysis
+    crop_sleep_recordings:
+      name: CropSleepRecordings
+      max_wake_duration_min: 30.0
+    split:
+      name: SklearnSplit
+      split_by: subject
+      valid_split_ratio: 0.2
+      test_split_ratio: 0.2
+      valid_random_state: 33
+      test_random_state: 33
+  channel_positions:
+    layout_or_montage_name: standard_1020
+  neuro:
+    mne_cpus: 1
+    scale_factor: 1.0e+6
+  # 20 contiguous 30 s epochs -> dense (5, 20) one-hot target at 1/30 Hz
+  target:
+    =replace=: true
+    name: LabelEncoder
+    allow_missing: true
+    event_types: SleepStage
+    event_field: stage
+    return_one_hot: true
+    aggregation: single
+    frequency: 0.03333333333333333
+  trigger_event_type: Eeg
+  start: 0.0
+  duration: 600.0
+  stride: 600.0
+  stride_drop_incomplete: true
+  summary_columns: [stage]
+output_per_time_step: true
+# W / N1 / N2 / N3 / R
+brain_model_output_size: &brain_model_output_size 5
+trainer_config.monitor: val/bal_acc
+trainer_config.mode: max
+loss:
+  name: CrossEntropyLoss
+  kwargs:
+    label_smoothing: 0.1
+metrics: !!python/object/apply:neuralbench.metric_configs.get_classification_metric_configs
+  - *brain_model_output_size

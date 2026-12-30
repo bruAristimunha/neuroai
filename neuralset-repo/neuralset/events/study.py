@@ -624,6 +624,7 @@ class Study(patterns.Scatter, base.Step):  # type: ignore[misc]
             raise RuntimeError(f"No timeline found for {name} in {self.path}")
         if (
             self._info is not None
+            and self._info.num_timelines > 0
             and self.query is None
             and self._info.num_timelines != len(tls)
         ):

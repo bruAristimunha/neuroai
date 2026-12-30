@@ -6,7 +6,7 @@
 
 """Source-neutral BIDS study bases.
 
-Subclass :class:`BidsEeg`, :class:`BidsFmri`, :class:`BidsFnirs`,
+Subclass :class:`BidsEeg`, :class:`BidsEmg`, :class:`BidsFmri`, :class:`BidsFnirs`,
 :class:`BidsIeeg`, or :class:`BidsMeg` to define a named study. Import the bases from
 ``neuralfetch.bids``; they are not datasets in ``Study.catalog()``.
 
@@ -30,7 +30,7 @@ from mne.io.constants import FIFF
 from neuralset import utils as nutils
 from neuralset.events import fmri_derivatives, study
 
-__all__ = ["BidsEeg", "BidsFmri", "BidsFnirs", "BidsIeeg", "BidsMeg"]
+__all__ = ["BidsEeg", "BidsEmg", "BidsFmri", "BidsFnirs", "BidsIeeg", "BidsMeg"]
 
 logger = logging.getLogger(__name__)
 
@@ -52,13 +52,14 @@ class _BidsMixin:
     path: Path  # provided by study.Study at runtime
 
     IGNORE: tp.ClassVar[tuple[str, ...]] = ()
+    ALLOW_DERIVATIVE_ROOT: tp.ClassVar[bool] = False
     BIDS_DATATYPE: tp.ClassVar[str]
     BIDS_SUFFIX: tp.ClassVar[str]
 
     # -- BIDS root -----------------------------------------------------------
 
-    @staticmethod
-    def _is_raw_bids_root(candidate: Path) -> bool:
+    @classmethod
+    def _is_raw_bids_root(cls, candidate: Path) -> bool:
         """Whether *candidate* is a **raw** BIDS dataset root.
 
         Derivative trees ship their own ``dataset_description.json``, so the
@@ -67,10 +68,14 @@ class _BidsMixin:
         BIDS marks them with ``DatasetType: "derivative"`` and defaults the
         field to ``"raw"`` when absent, so filter on that rather than on
         directory names (which are arbitrary: ``fmriprep-mni6cifti``, ...).
+        When :attr:`ALLOW_DERIVATIVE_ROOT` is ``True``, derivative-marked roots
+        are accepted as well.
         """
         description = candidate / "dataset_description.json"
         if not description.exists():
             return False
+        if cls.ALLOW_DERIVATIVE_ROOT:
+            return True
         try:
             meta = json.loads(description.read_text("utf8"))
         except (OSError, json.JSONDecodeError):
@@ -226,6 +231,7 @@ class _MneBidsMixin(_BidsMixin):
     """
 
     requirements: tp.ClassVar[tuple[str, ...]] = ("mne-bids>=0.19",)
+    BIDS_EXTENSIONS: tp.ClassVar[tuple[str, ...] | None] = None
 
     # -- discovery (mne_bids) ------------------------------------------------
 
@@ -241,7 +247,11 @@ class _MneBidsMixin(_BidsMixin):
         # read_raw_bids/mne.io.read_raw. Restrict to the canonical entry-point
         # extension(s) for this datatype so each recording yields exactly one
         # timeline.
-        extensions = ALLOWED_DATATYPE_EXTENSIONS.get(self.BIDS_DATATYPE)
+        extensions = (
+            list(self.BIDS_EXTENSIONS)
+            if self.BIDS_EXTENSIONS is not None
+            else ALLOWED_DATATYPE_EXTENSIONS.get(self.BIDS_DATATYPE)
+        )
         roots = self._bids_roots()
         for root in roots:
             paths = find_matching_paths(
@@ -476,6 +486,56 @@ class BidsEeg(_BidsMneBase, register=False):
     device: tp.ClassVar[str] = "Eeg"
     BIDS_DATATYPE: tp.ClassVar[str] = "eeg"
     BIDS_SUFFIX: tp.ClassVar[str] = "eeg"
+
+
+class BidsEmg(_BidsMneBase, register=False):
+    """Base for named EMG studies stored in BIDS format.
+
+    Subclass and provide ``_download()`` for the dataset source. Override
+    ``_bids_root()`` for a non-standard layout and ``_load_timeline_events()``
+    for study-specific events. Raw loading applies BIDS channel metadata via
+    ``mne_bids.read_raw_bids`` and falls back to reading the raw file with
+    ``_channels.tsv`` typing and ``emg`` channel coercion when sidecars are
+    incomplete.
+    """
+
+    device: tp.ClassVar[str] = "Emg"
+    BIDS_DATATYPE: tp.ClassVar[str] = "emg"
+    BIDS_SUFFIX: tp.ClassVar[str] = "emg"
+    BIDS_EXTENSIONS: tp.ClassVar[tuple[str, ...] | None] = (
+        ".edf",
+        ".bdf",
+        ".vhdr",
+        ".set",
+    )
+    ON_CH_MISMATCH: tp.ClassVar[str] = "reorder"
+
+    def _load_raw(self, timeline: dict[str, tp.Any]) -> mne.io.BaseRaw:
+        bp = self._get_bids_path(timeline)
+        with nutils.ignore_all():
+            try:
+                raw = super()._load_raw(timeline)
+            except (
+                ValueError,
+                RuntimeError,
+                AssertionError,
+                KeyError,
+                NotImplementedError,
+            ):
+                raw = self._read_raw_with_sidecar_types(bp)
+            return self._coerce_untyped_emg(raw)
+
+    @staticmethod
+    def _coerce_untyped_emg(raw: mne.io.BaseRaw) -> mne.io.BaseRaw:
+        types = set(raw.get_channel_types())
+        if "emg" in types:
+            return raw
+        eeg_names = [
+            ch for ch, t in zip(raw.ch_names, raw.get_channel_types()) if t == "eeg"
+        ]
+        if eeg_names:
+            raw.set_channel_types(dict.fromkeys(eeg_names, "emg"), verbose="ERROR")
+        return raw
 
 
 class BidsIeeg(_BidsMneBase, register=False):

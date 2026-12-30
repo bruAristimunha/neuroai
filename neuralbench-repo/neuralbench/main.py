@@ -24,6 +24,7 @@ from lightning.pytorch.callbacks import (
     EarlyStopping,
     LearningRateMonitor,
     ModelCheckpoint,
+    StochasticWeightAveraging,
     Timer,
 )
 from lightning.pytorch.loggers import CSVLogger, WandbLogger
@@ -150,6 +151,18 @@ class Experiment(BaseExperiment):
     max_neuro_hours_per_epoch: float | None = None
     loss: BaseLoss
     lightning_optimizer_config: LightningOptimizer
+    # NB-1 / NB-3 / NB-6 / NB-10 task-independent training & alignment controls
+    output_layout: tp.Literal["auto", "channel_major", "time_major"] = "auto"
+    target_alignment: tp.Literal["right_tail", "center_crop", "none"] = "right_tail"
+    ignore_first_n_steps: int = 0
+    ignore_target_value: float | None = None
+    label_smoothing: float | None = None
+    param_regularizers: list[dict[str, tp.Any]] = []
+    use_swa: bool = False
+    swa_lrs: float | list[float] | None = None
+    swa_epoch_start: float | int = 0.8
+    csp_projection: transforms.CspSpatialProjection | None = None
+    process_id: int | None = None
 
     # Evaluation
     eval_only: bool = False
@@ -283,6 +296,7 @@ class Experiment(BaseExperiment):
             loss=self.loss,
             target_scaler=self.target_scaler,
             output_per_time_step=self.output_per_time_step,
+            csp_projection=self.csp_projection,
         )
 
         loss_kwargs: dict[str, tp.Any] = {}
@@ -295,18 +309,34 @@ class Experiment(BaseExperiment):
                 logger=LOGGER,
             )
 
+        loss_cfg = _with_label_smoothing(self.loss, self.label_smoothing, loss_kwargs)
+        pos_cfg = getattr(self.data, "channel_positions", None)
+        pos_scale = (
+            float(getattr(pos_cfg, "factor", 1.0) or 1.0)
+            if pos_cfg is not None and getattr(pos_cfg, "normalize", "min_max") is None
+            else 1.0
+        )
+
         self._brain_module = BrainModule(
             model=brain_model,
             ch_names=ch_names,
             target_scaler=self.target_scaler,
             log_rate_offset=log_rate_offset,
-            loss=self.loss.build(**loss_kwargs),
+            loss=loss_cfg.build(**loss_kwargs),
             lightning_optimizer_config=self.lightning_optimizer_config,
             metrics={
                 f"{split}/{metric.log_name}": metric.build()
                 for metric in self.metrics
                 for split in metric.splits
             },
+            monitor=getattr(self.trainer_config, "monitor", None),
+            pos_scale=pos_scale,
+            output_layout=self.output_layout,
+            target_alignment=self.target_alignment,
+            ignore_first_n_steps=self.ignore_first_n_steps,
+            ignore_target_value=self.ignore_target_value,
+            param_regularizers=self.param_regularizers,
+            process_id=self.process_id,
         )
         pl.seed_everything(self.seed, workers=True)
 
@@ -407,6 +437,17 @@ class Experiment(BaseExperiment):
                 callbacks.append(PlotRegressionScatter())
         else:
             callbacks.append(LearningRateMonitor(logging_interval="step"))
+            if self.use_swa:
+                swa_lrs = (
+                    self.swa_lrs
+                    if self.swa_lrs is not None
+                    else getattr(self.lightning_optimizer_config.optimizer, "lr", 1e-4)
+                )
+                callbacks.append(
+                    StochasticWeightAveraging(
+                        swa_lrs=swa_lrs, swa_epoch_start=self.swa_epoch_start
+                    )
+                )
             if self.optuna_trial is not None:
                 if (self.infra.gpus_per_node or 0) > 1:
                     # optuna-integration prunes under DDP only with an RDB storage
@@ -686,3 +727,59 @@ class Experiment(BaseExperiment):
 
 # aggregator.py forward-references Experiment, which pydantic needs to validate it
 BenchmarkAggregator.model_rebuild(_types_namespace={"Experiment": Experiment})
+
+
+def _with_label_smoothing(
+    loss: BaseLoss, label_smoothing: float | None, loss_kwargs: dict[str, tp.Any]
+) -> BaseLoss:
+    """Inject ``label_smoothing`` into CrossEntropyLoss configs without colliding
+    with explicit ``loss.kwargs.label_smoothing``."""
+    if label_smoothing is None:
+        return loss
+    loss_name = type(loss).__name__
+    if loss_name == "CrossEntropyLoss":
+        if "label_smoothing" not in getattr(loss, "kwargs", {}):
+            loss_kwargs["label_smoothing"] = label_smoothing
+        return loss
+    if loss_name == "SubjectLevelCrossEntropyLoss":
+        if getattr(loss, "label_smoothing", 0.0) == 0.0:
+            return loss.model_copy(update={"label_smoothing": label_smoothing})
+        return loss
+    if loss_name == "MultiLoss" and hasattr(loss, "losses"):
+        sub = getattr(loss, "losses")
+        if isinstance(sub, dict):
+            updated = {
+                k: _inject_ce_label_smoothing(v, label_smoothing) for k, v in sub.items()
+            }
+            return loss.model_copy(update={"losses": updated})
+        return loss.model_copy(
+            update={"losses": _inject_ce_label_smoothing(sub, label_smoothing)}
+        )
+    return loss
+
+
+def _inject_ce_label_smoothing(loss: BaseLoss, label_smoothing: float) -> BaseLoss:
+    name = type(loss).__name__
+    if name == "CrossEntropyLoss":
+        kwargs = dict(getattr(loss, "kwargs", {}))
+        if "label_smoothing" not in kwargs:
+            kwargs["label_smoothing"] = label_smoothing
+            return loss.model_copy(update={"kwargs": kwargs})
+    elif name == "SubjectLevelCrossEntropyLoss":
+        if getattr(loss, "label_smoothing", 0.0) == 0.0:
+            return loss.model_copy(update={"label_smoothing": label_smoothing})
+    elif name == "MultiLoss" and hasattr(loss, "losses"):
+        sub = getattr(loss, "losses")
+        if isinstance(sub, dict):
+            return loss.model_copy(
+                update={
+                    "losses": {
+                        k: _inject_ce_label_smoothing(v, label_smoothing)
+                        for k, v in sub.items()
+                    }
+                }
+            )
+        return loss.model_copy(
+            update={"losses": _inject_ce_label_smoothing(sub, label_smoothing)}
+        )
+    return loss

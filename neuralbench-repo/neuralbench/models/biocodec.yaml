@@ -1,0 +1,27 @@
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+# All rights reserved.
+#
+# This source code is licensed under the license found in the
+# LICENSE file in the root directory of this source tree.
+
+data:
+  neuro:
+    frequency: 250.0
+    filter:
+      - 0.5
+      - 75.0
+    notch_filter:
+      - 50.0
+      - 60.0
+    baseline: null
+    scaler: StandardScaler
+    clamp: 15.0
+brain_model_config:
+  =replace=: true
+  name: BioCodecDownstream
+  d_model: 128
+  n_heads: 4
+  n_temporal_layers: 2
+  n_channel_layers: 1
+  freeze_codec: true
+downstream_model_wrapper: null

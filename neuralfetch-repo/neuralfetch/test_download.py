@@ -1246,3 +1246,41 @@ def test_download_api_has_no_permission_options():
 
     assert "file_mode" not in inspect.signature(download.download_file).parameters
     assert "file_mode" not in download.Zenodo.model_fields
+
+
+class _NemarRequirementsEmg(download.NemarMixin, bids.BidsEmg):
+    dataset_name: tp.ClassVar[str] = "nm000108"
+    dataset_version: tp.ClassVar[str | None] = "1.0.2"
+    download_include: tp.ClassVar[tuple[str, ...]] = ("sub-01/**",)
+    download_exclude: tp.ClassVar[tuple[str, ...]] = ("sourcedata/**",)
+
+
+def test_nemar_mixin() -> None:
+    assert download.NemarMixin.__name__ == "NemarMixin"
+    assert not issubclass(download.NemarMixin, download.BaseDownload)
+    assert {"mne-bids>=0.19", "nemar-py>=0.3.1"} <= set(
+        _NemarRequirementsEmg.requirements
+    )
+
+
+@pytest.mark.parametrize("overwrite", [False, True])
+def test_nemar_mixin_download_delegates(
+    overwrite: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sibling = tmp_path / "_NemarRequirementsEmg" / "download" / "keep.txt"
+    sibling.parent.mkdir(parents=True, exist_ok=True)
+    sibling.write_text("keep", encoding="utf8")
+
+    factory = Mock()
+    monkeypatch.setattr(download, "Nemar", factory)
+    instance = _NemarRequirementsEmg(path=tmp_path)
+    instance._download(overwrite=overwrite)
+    factory.assert_called_once_with(
+        study="nm000108",
+        version="1.0.2",
+        dset_dir=instance.path,
+        include=["sub-01/**"],
+        exclude=["sourcedata/**"],
+    )
+    factory.return_value.download.assert_called_once_with(overwrite=overwrite)
+    assert sibling.read_text("utf8") == "keep"

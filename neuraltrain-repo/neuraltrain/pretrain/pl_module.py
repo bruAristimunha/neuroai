@@ -14,6 +14,7 @@ over the epoch by Lightning). Like the losses, the metrics are each rank's own, 
 rank 0's are logged.
 """
 
+import copy
 import typing as tp
 from pathlib import Path
 
@@ -31,6 +32,17 @@ from .targets import Target
 _STAGES = ("train", "val", "test")
 
 
+def update_ema(online: nn.Module, target: nn.Module, decay: float = 0.996) -> None:
+    """Update *target* weights as an exponential moving average of *online*."""
+    with torch.no_grad():
+        for p_online, p_target in zip(
+            online.parameters(), target.parameters(), strict=True
+        ):
+            p_target.data.mul_(decay).add_(p_online.data, alpha=1.0 - decay)
+        for b_online, b_target in zip(online.buffers(), target.buffers(), strict=True):
+            b_target.data.copy_(b_online.data)
+
+
 class LightningModule(pl.LightningModule):
     """Torch-lightning module for joint masked-reconstruction training."""
 
@@ -40,13 +52,37 @@ class LightningModule(pl.LightningModule):
         optim_config: BaseOptimizer,
         config: dict[str, tp.Any] | None = None,
         checkpoint_path: Path | None = None,
+        ema_decay: float | None = None,
+        target_encoder: nn.Module | None = None,
     ) -> None:
         super().__init__()
         self.model = model
         self.optim_config = optim_config
         self.config = config or {}
         self.checkpoint_path = checkpoint_path
+        if ema_decay is not None and not 0.0 <= ema_decay <= 1.0:
+            raise ValueError(f"ema_decay must be in [0, 1], got {ema_decay}.")
+        self.ema_decay = ema_decay
+        self.target_encoder: nn.Module | None = None
+        if ema_decay is not None:
+            online = getattr(model, "encoder", model)
+            self.target_encoder = (
+                copy.deepcopy(online) if target_encoder is None else target_encoder
+            )
+            for param in self.target_encoder.parameters():
+                param.requires_grad = False
+            self.target_encoder.eval()
         self._build_losses_and_metrics()
+
+    def update_target_encoder(self) -> None:
+        """Advance EMA target encoder weights one step from the online encoder."""
+        if self.target_encoder is None or self.ema_decay is None:
+            return
+        online = getattr(self.model, "encoder", self.model)
+        update_ema(online, self.target_encoder, decay=self.ema_decay)
+
+    def on_train_batch_end(self, outputs: tp.Any, batch: tp.Any, batch_idx: int) -> None:
+        self.update_target_encoder()
 
     # -- config-driven metrics --------------------------------------------
     def _build_losses_and_metrics(self) -> None:

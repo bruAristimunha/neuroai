@@ -6,10 +6,11 @@
 
 from . import study as study
 from .export import BidsExporter, study_to_bids
-from .study import BidsEeg, BidsFmri, BidsFnirs, BidsIeeg, BidsMeg
+from .study import BidsEeg, BidsEmg, BidsFmri, BidsFnirs, BidsIeeg, BidsMeg
 
 __all__ = [
     "BidsEeg",
+    "BidsEmg",
     "BidsExporter",
     "BidsFmri",
     "BidsFnirs",

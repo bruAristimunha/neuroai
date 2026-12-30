@@ -234,31 +234,83 @@ class BaseBrainModelConfig(BaseModelConfig):
 #: context (see :attr:`BaseBrainDecodeModel.required_fields`).
 RequiredBuildField = tp.Literal["ch_names", "n_times", "sfreq"]
 
+ForwardMethod = tp.Literal["forward", "decode_frames", "forward_modalities"]
+
+_UNSUPPORTED_CODEC_CLASSES: frozenset[str] = frozenset({"BioCodec"})
+_UNSUPPORTED_CODEC_FINAL_LAYERS: frozenset[str] = frozenset({"SEANetDecoder"})
+
+
+def _is_waveform_codec_cls(cls: tp.Any) -> bool:
+    return isinstance(cls, type) and cls.__name__ in _UNSUPPORTED_CODEC_CLASSES
+
+
+def _is_waveform_codec(model: nn.Module) -> bool:
+    if type(model).__name__ in _UNSUPPORTED_CODEC_CLASSES:
+        return True
+    final_layer = getattr(model, "final_layer", None)
+    return (
+        final_layer is not None
+        and type(final_layer).__name__ in _UNSUPPORTED_CODEC_FINAL_LAYERS
+    )
+
+
+def _extract_feature_tensor(
+    out: tp.Any,
+    feature_key: tp.Literal["features", "embedding", "tokens"],
+) -> torch.Tensor:
+    if isinstance(out, dict):
+        if feature_key in out and out[feature_key] is not None:
+            return tp.cast(torch.Tensor, out[feature_key])
+        if "features" in out and out["features"] is not None:
+            return tp.cast(torch.Tensor, out["features"])
+    return tp.cast(torch.Tensor, out)
+
 
 class _BraindecodeFeaturesWrapper(nn.Module):
-    """Extracts encoder features via braindecode's native ``model(x, return_features=True)``."""
+    """Wraps a braindecode model for native feature extraction or alternate forward entrypoints."""
 
     def __init__(
         self,
         model: nn.Module,
         feature_key: tp.Literal["features", "embedding", "tokens"] = "features",
+        forward_method: ForwardMethod = "forward",
+        extract_features: bool = True,
     ) -> None:
         super().__init__()
         self.model = model
         self.feature_key = feature_key
+        self.forward_method = forward_method
+        self.extract_features = extract_features
+
+    def __getattr__(self, name: str) -> tp.Any:
+        try:
+            return super().__getattr__(name)
+        except AttributeError:
+            modules = self.__dict__.get("_modules", {})
+            if name != "model" and "model" in modules:
+                return getattr(modules["model"], name)
+            raise
 
     @property
     def mapping(self) -> dict[str, str]:
         inner = getattr(self.model, "mapping", None) or {}
         return {k: f"model.{v}" for k, v in inner.items()}
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        out = self.model(x, return_features=True)
-        if isinstance(out, dict):
-            if self.feature_key in out and out[self.feature_key] is not None:
-                return tp.cast(torch.Tensor, out[self.feature_key])
-            return tp.cast(torch.Tensor, out["features"])
-        return tp.cast(torch.Tensor, out)
+    def forward(self, x: torch.Tensor, *args: tp.Any, **kwargs: tp.Any) -> tp.Any:
+        if self.forward_method != "forward":
+            out = getattr(self.model, self.forward_method)(x, *args, **kwargs)
+        elif self.extract_features:
+            # Never guard with inspect.signature(model.forward): Braindecode's
+            # EEGModuleMixin.__call__ intercepts return_features=True via a
+            # pre-hook on self.final_layer even when forward() omits the arg.
+            out = self.model(x, *args, return_features=True, **kwargs)
+        else:
+            out = self.model(x, *args, **kwargs)
+        return (
+            _extract_feature_tensor(out, self.feature_key)
+            if self.extract_features
+            else out
+        )
 
 
 # Base class for braindecode model configs (using kwargs pattern)
@@ -276,7 +328,8 @@ class BaseBrainDecodeModel(BaseBrainModelConfig):
       is configured, delegates montage projection and in-model resampling to
       ``EEGModuleMixin.adapt_input(...)``.
     * **Multi-checkpoint Hub loading** -- ``pretrained_filename`` forwards
-      ``filename=...`` to ``from_pretrained()``.
+      ``filename=...`` to ``from_pretrained()``, and ``from_pretrained_converter``
+      applies converters from :mod:`neuraltrain.models.pretrained_converters`.
     * **Native headless encoder mode** -- when ``n_outputs=None`` (downstream
       probing / LoRA presets) without legacy feature-return kwargs, constructs
       the model natively headless (``n_outputs=None``) and reads
@@ -290,11 +343,14 @@ class BaseBrainDecodeModel(BaseBrainModelConfig):
     from_pretrained_name: str | None = None
     from_pretrained_revision: str | None = None
     pretrained_filename: str | None = None
+    from_pretrained_converter: str | None = None
     channel_mapping: dict[str, str] | None = None
     channel_strategy: str | None = None
     channel_strategy_kwargs: dict[str, tp.Any] | None = None
     adapt_sfreq: bool = False
     feature_key: tp.Literal["features", "embedding", "tokens"] = "features"
+    forward_method: ForwardMethod = "forward"
+    spectral_norm_modules: list[str] = pydantic.Field(default_factory=list)
 
     @classmethod
     def _ensure_model_class(cls) -> None:
@@ -352,6 +408,18 @@ class BaseBrainDecodeModel(BaseBrainModelConfig):
                 f"Build kwargs overlap with config kwargs for keys: {overlap}."
             )
         kwargs = self.kwargs | kwargs
+        if self.from_pretrained_converter is not None:
+            from .pretrained_converters import load_pretrained_with_converter
+
+            model = self._MODEL_CLASS(**kwargs)
+            load_pretrained_with_converter(
+                model,
+                self.from_pretrained_converter,
+                repo_or_path=self.from_pretrained_name,
+                filename=self.pretrained_filename,
+                revision=self.from_pretrained_revision,
+            )
+            return tp.cast(nn.Module, model)
         if self.from_pretrained_name is not None:
             if self.from_pretrained_revision is not None:
                 kwargs["revision"] = self.from_pretrained_revision
@@ -376,9 +444,13 @@ class BaseBrainDecodeModel(BaseBrainModelConfig):
         """Map context values onto braindecode constructor kwarg names."""
         params = type(self)._init_param_names()
         mapped_chs = self._map_chs_info(chs_info)
+        use_bd_from_pretrained = (
+            self.from_pretrained_name is not None
+            and self.from_pretrained_converter is None
+        )
 
         bd_kwargs: dict[str, tp.Any] = {"n_chans": n_spatial_locations}
-        if self.from_pretrained_name is not None:
+        if use_bd_from_pretrained:
             if "n_times" in self.required_fields:
                 bd_kwargs["n_times"] = n_temporal_samples
         else:
@@ -386,9 +458,7 @@ class BaseBrainDecodeModel(BaseBrainModelConfig):
         if n_outputs is not None:
             bd_kwargs["n_outputs"] = n_outputs
 
-        defer_chs = (
-            self.from_pretrained_name is not None and self.channel_strategy is not None
-        )
+        defer_chs = use_bd_from_pretrained and self.channel_strategy is not None
         if "ch_names" in self.required_fields:
             assert mapped_chs is not None, (
                 f"{type(self).__name__} requires channel names (ctx.ch_names), "
@@ -404,7 +474,7 @@ class BaseBrainDecodeModel(BaseBrainModelConfig):
         ):
             bd_kwargs["chs_info"] = mapped_chs
 
-        defer_sfreq = self.from_pretrained_name is not None and self.adapt_sfreq
+        defer_sfreq = use_bd_from_pretrained and self.adapt_sfreq
         if "sfreq" in self.required_fields:
             assert frequency is not None, (
                 f"{type(self).__name__} requires the sampling rate "
@@ -453,6 +523,34 @@ class BaseBrainDecodeModel(BaseBrainModelConfig):
         if adapt_kwargs:
             adapt(**adapt_kwargs)
 
+    def _apply_spectral_norm(self, model: nn.Module) -> None:
+        if not self.spectral_norm_modules:
+            return
+        from torch.nn.utils import parametrize
+        from torch.nn.utils.parametrizations import spectral_norm
+
+        for pattern in self.spectral_norm_modules:
+            allow_spatial = "spatial" in pattern.split(".")
+            matched = 0
+            for mod_name, mod in model.named_modules():
+                if not mod_name:
+                    continue
+                if mod_name != pattern and not mod_name.endswith(f".{pattern}"):
+                    continue
+                if not allow_spatial and "spatial" in mod_name.split("."):
+                    continue
+                weight = getattr(mod, "weight", None)
+                if not isinstance(weight, torch.Tensor):
+                    continue
+                if not parametrize.is_parametrized(mod, "weight"):
+                    spectral_norm(mod)
+                matched += 1
+            if matched == 0:
+                raise ValueError(
+                    f"spectral_norm_modules entry {pattern!r} matched no weighted "
+                    f"submodule in {type(model).__name__}."
+                )
+
     def build(
         self,
         n_spatial_locations: int,
@@ -483,15 +581,25 @@ class BaseBrainDecodeModel(BaseBrainModelConfig):
             self._MODEL_CLASS, EEGModuleMixin
         )
 
+        if want_features and _is_waveform_codec_cls(self._MODEL_CLASS):
+            raise ValueError(
+                f"{self._MODEL_CLASS.__name__} is a waveform codec; "
+                "use BioCodecDownstream for downstream tasks."
+            )
+
+        use_bd_from_pretrained = (
+            self.from_pretrained_name is not None
+            and self.from_pretrained_converter is None
+        )
+
         stripped_fallback = False
-        if want_features and self.from_pretrained_name is None:
+        if want_features and not use_bd_from_pretrained:
             if is_eeg_mixin:
                 try:
                     model = self._construct(**(bd_kwargs | {"n_outputs": None}))
                 except (TypeError, ValueError):
                     model = self._construct(**(bd_kwargs | {"n_outputs": 1}))
-                    if isinstance(getattr(model, "final_layer", None), nn.Module):
-                        model.final_layer = nn.Identity()  # type: ignore[assignment]
+                    if not hasattr(model, "final_layer"):
                         stripped_fallback = True
             else:
                 params = type(self)._init_param_names()
@@ -503,10 +611,36 @@ class BaseBrainDecodeModel(BaseBrainModelConfig):
         else:
             model = self._construct(**bd_kwargs)
 
+        if want_features and _is_waveform_codec(model):
+            raise ValueError(
+                f"{type(model).__name__} is a waveform codec; "
+                "use BioCodecDownstream for downstream tasks."
+            )
+
         self._apply_adapt_input(model, mapped_chs, frequency)
+        self._apply_spectral_norm(model)
+
+        if self.forward_method != "forward" and not callable(
+            getattr(model, self.forward_method, None)
+        ):
+            raise ValueError(
+                f"{type(model).__name__} does not define {self.forward_method}()."
+            )
 
         if want_features and not stripped_fallback and isinstance(model, EEGModuleMixin):
-            return _BraindecodeFeaturesWrapper(model, feature_key=self.feature_key)
+            return _BraindecodeFeaturesWrapper(
+                model,
+                feature_key=self.feature_key,
+                forward_method=self.forward_method,
+                extract_features=True,
+            )
+        if self.forward_method != "forward":
+            return _BraindecodeFeaturesWrapper(
+                model,
+                feature_key=self.feature_key,
+                forward_method=self.forward_method,
+                extract_features=False,
+            )
         return model
 
 

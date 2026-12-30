@@ -366,7 +366,7 @@ ALL_UNVALIDATED_TASKS: list[str] = sorted(set(sum(UNVALIDATED_TASKS.values(), []
 # every device folder, with or without tasks: an empty one lists an upcoming device
 ALL_DEVICES: list[str] = sorted(set(TASKS) | set(UNVALIDATED_TASKS))
 #: device names as the benchmark names write them (NeuralBench-iEEG), if not upper-cased
-DEVICE_LABELS = {"ieeg": "iEEG", "fmri": "fMRI", "fnirs": "fNIRS"}
+DEVICE_LABELS = {"ieeg": "iEEG", "fmri": "fMRI", "fnirs": "fNIRS", "psg": "PSG"}
 #: every validated task on every dataset: NeuralBench-<Device>-Extended
 EXTENDED = "extended"
 #: version of NeuralBench-<Device> and its Extended variant; a suite YAML carries its own
@@ -603,6 +603,7 @@ DEVICE_CLASSIC_MODELS: dict[str, list[str]] = {
     ],
     # not the EEG ones, which expect EEG channels, not sorted units
     "spikes": _cli_names(family="classic", device="spikes"),
+    "psg": CLASSIC_MODELS,
 }
 DEVICE_FM_MODELS: dict[str, list[str]] = {
     "eeg": FM_MODELS,
@@ -617,6 +618,7 @@ DEVICE_FM_MODELS: dict[str, list[str]] = {
     "emg": _cli_names(family="foundation", device="emg"),
     # none: the EEG ones expect EEG channels, not sorted units
     "spikes": _cli_names(family="foundation", device="spikes"),
+    "psg": FM_MODELS,
 }
 # Per-device baselines (the EEG list holds them all).
 DEVICE_BASELINE_MODELS: dict[str, list[str]] = {
@@ -654,6 +656,8 @@ DEVICE_BASELINE_MODELS: dict[str, list[str]] = {
     ],
     # no sklearn pipeline predicts a pose trajectory or a CTC keystroke sequence
     "emg": ["chance", "dummy"],
+    "psg": ["chance", "dummy", "cov_ts_lr"],
+    "spikes": ["chance", "dummy", "channel_mean_lr", "channel_mean_ridge"],
 }
 
 # The sklearn baseline of each task (the Handcrafted bar of the plots): Xdawn
@@ -703,7 +707,13 @@ FEATURE_BASED_BY_TASK: dict[str, str] = {
     "artifact": "cov_ts_lr",  # multilabel -> wrapped in OneVsRestClassifier
     "sex": "cov_ts_lr",
     "sleep_stage": "cov_ts_lr",
+    "sleep_stage_seq2seq": "cov_ts_lr",
+    "sleep_stage_last10": "cov_ts_lr",
+    "sleep_stage_center5": "cov_ts_lr",
     "sleep_arousal": "cov_ts_lr",
+    "sleep_arousal_seg": "cov_ts_lr",
+    "tdbrain": "cov_ts_lr",
+    "gesture": "cov_ts_lr",
     # Univariate regression.
     "age": "cov_ts_ridge",
     "reaction_time": "cov_ts_ridge",
@@ -785,6 +795,13 @@ FEATURE_BASED_BY_DEVICE_TASK: dict[str, dict[str, str]] = {
         # the Neuroprobe suite: binary contrasts over a second of film, which
         # Neuroprobe itself probes with band power rather than the waveform
         "neuroprobe": "spectrogram_mean_lr",
+    },
+    "psg": {
+        "sleep_arousal_seg": "cov_ts_lr",
+    },
+    "spikes": {
+        "kinematics": "channel_mean_ridge",
+        "phoneme_ctc": "channel_mean_lr",
     },
 }
 for _device, _by_task in _PLUGIN_BASELINES.items():
