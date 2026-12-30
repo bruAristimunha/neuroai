@@ -1955,6 +1955,7 @@ class PairedFnirsExtractor(FnirsExtractor):
     """
 
     max_pairs: int | None = pydantic.Field(default=None, ge=1)
+    channel_layout: tp.Literal["interleaved", "stacked"] = "interleaved"
 
     def _preprocess_raw(self, raw: mne.io.Raw, event: etypes.MneRaw) -> MneTimedArray:
         raw = self._pick_channels(raw, self.picks)
@@ -1974,7 +1975,38 @@ class PairedFnirsExtractor(FnirsExtractor):
             update.update(compute_optical_density=False, compute_heamo_response=False)
         # picks and band applied: not again by the base class
         base = self.model_copy(update=update)
-        return FnirsExtractor._preprocess_raw(base, raw, event)
+        ta = FnirsExtractor._preprocess_raw(base, raw, event)
+        if self.channel_layout == "stacked":
+            ta = self._stack_chromophores(ta)
+        return ta
+
+    @staticmethod
+    def _stack_chromophores(ta: MneTimedArray) -> MneTimedArray:
+        """Reorder an interleaved ``[hbo_1, hbr_1, ...]`` array to ``[hbo_1..hbo_P, hbr_1..hbr_P]``."""
+        ch_types = ta.ch_types
+        order = [i for i, t in enumerate(ch_types) if t == "hbo"] + [
+            i for i, t in enumerate(ch_types) if t == "hbr"
+        ]
+        other = [i for i, t in enumerate(ch_types) if t not in ("hbo", "hbr")]
+        order.extend(other)
+        if order == list(range(len(ch_types))):
+            return ta
+        header = dict(ta.header)
+        header["ch_names"] = ",".join(ta.ch_names[i] for i in order)
+        header["ch_types"] = ",".join(ch_types[i] for i in order)
+        if header.get("ch_coil_types"):
+            coils = header["ch_coil_types"].split(",")
+            header["ch_coil_types"] = ",".join(coils[i] for i in order)
+        header["ch_locs"] = np.asarray(header["ch_locs"])[order]
+        for key in ("scaler_center", "scaler_scale"):
+            if header.get(key) is not None:
+                header[key] = np.asarray(header[key])[order]
+        return MneTimedArray(
+            data=np.asarray(ta.data)[order],
+            frequency=ta.frequency,
+            start=ta.start,
+            header=header,
+        )
 
     def _distance_band(self, raw: mne.io.Raw) -> mne.io.Raw:
         """``raw`` without the fNIRS channels whose measured source-detector

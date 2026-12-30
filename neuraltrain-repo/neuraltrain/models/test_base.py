@@ -205,3 +205,104 @@ def test_build_params_are_context_backed() -> None:
     assert "Linear" in checked, (
         f"expected Linear to be exercised by this gate; only checked {checked}"
     )
+
+
+def test_braindecode_auto_forwards_chs_info_locs_sfreq_and_channel_mapping() -> None:
+    captured: dict[str, tp.Any] = {}
+
+    class _DummyBD(torch.nn.Module):
+        def __init__(
+            self,
+            n_chans: int | None = None,
+            n_times: int | None = None,
+            n_outputs: int | None = 2,
+            chs_info: list[dict[str, tp.Any]] | None = None,
+            sfreq: float | None = None,
+        ) -> None:
+            super().__init__()
+            captured.update(
+                n_chans=n_chans,
+                n_times=n_times,
+                n_outputs=n_outputs,
+                chs_info=chs_info,
+                sfreq=sfreq,
+            )
+            self.final_layer = torch.nn.Linear(n_chans or 1, n_outputs or 1)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.final_layer(x.mean(-1))
+
+    class _DummyBDCfg(base.BaseBrainDecodeModel):
+        _MODEL_CLASS: tp.ClassVar[tp.Any] = _DummyBD
+
+    ctx = BrainModelBuildContext(
+        n_spatial_locations=2,
+        n_temporal_samples=64,
+        n_outputs=3,
+        frequency=200.0,
+        ch_names=["E1", "E2"],
+        ch_locs=((0.01, 0.02, 0.03), (float("nan"), float("nan"), float("nan"))),
+    )
+    cfg = _DummyBDCfg(channel_mapping={"E1": "Fp1"})
+    model = cfg.build_from_context(ctx)
+    assert isinstance(model, _DummyBD)
+    assert captured["sfreq"] == 200.0
+    assert captured["chs_info"][0]["ch_name"] == "Fp1"
+    assert captured["chs_info"][0]["loc"][:3] == [0.01, 0.02, 0.03]
+    assert len(captured["chs_info"][0]["loc"]) == 12
+    assert captured["chs_info"][1] == {"ch_name": "E2"}
+
+    # Explicit kwargs["sfreq"] wins with no overlap error
+    captured.clear()
+    _DummyBDCfg(kwargs={"sfreq": 128.0}).build_from_context(ctx)
+    assert captured["sfreq"] == 128.0
+
+
+def test_braindecode_native_headless_features_and_adapt_input(mocker) -> None:
+    # Real braindecode EEGNet built natively headless (n_outputs=None)
+    ctx = BrainModelBuildContext(
+        n_spatial_locations=4,
+        n_temporal_samples=128,
+        n_outputs=None,
+        frequency=128.0,
+        ch_names=["Fp1", "Fp2", "C3", "C4"],
+    )
+    enc_feat = getattr(base, "EEGNet")().build_from_context(ctx)
+    assert isinstance(enc_feat, base._BraindecodeFeaturesWrapper)
+    x = torch.randn(2, 4, 128)
+    assert enc_feat(x).shape[:2] == (2, 16)
+
+    enc_emb = getattr(base, "EEGNet")(feature_key="embedding").build_from_context(ctx)
+    assert enc_emb(x).shape == (2, 16)
+
+    # pretrained_filename forwards as filename= to from_pretrained
+    cfg_fn = getattr(base, "EEGNet")(
+        from_pretrained_name="org/repo", pretrained_filename="model_large.safetensors"
+    )
+    fp = mocker.patch.object(cfg_fn._MODEL_CLASS, "from_pretrained")
+    cfg_fn.build(n_spatial_locations=4, n_temporal_samples=128, n_outputs=2)
+    assert fp.call_args[1]["filename"] == "model_large.safetensors"
+
+    # adapt_input delegates channel_strategy / adapt_sfreq cleanly to braindecode
+    adapt_cfg = getattr(base, "EEGNet")(channel_strategy="nearest", adapt_sfreq=True)
+    adapt_spy = mocker.patch.object(braindecode.models.EEGNet, "adapt_input")
+    adapt_cfg.build_from_context(
+        BrainModelBuildContext(
+            n_spatial_locations=4,
+            n_temporal_samples=128,
+            n_outputs=2,
+            frequency=256.0,
+            ch_names=["Fp1", "Fp2", "C3", "C4"],
+        )
+    )
+    adapt_spy.assert_called_once()
+    call_kw = adapt_spy.call_args.kwargs
+    assert call_kw["channel_strategy"] == "nearest"
+    assert call_kw["sfreq"] == 256.0
+    assert len(call_kw["chs_info"]) == 4
+
+
+def test_register_braindecode_models_skips_non_modules() -> None:
+    assert hasattr(base, "EEGNet")
+    assert not hasattr(base, "build_model_config")
+    assert not hasattr(base, "models_mandatory_parameters")

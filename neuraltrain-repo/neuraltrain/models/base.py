@@ -10,10 +10,12 @@ import dataclasses
 import functools
 import importlib
 import inspect
+import math
 import typing as tp
 import warnings
 
 import pydantic
+import torch
 from exca import helpers
 from torch import nn
 
@@ -76,6 +78,7 @@ class BrainModelBuildContext:
     n_outputs: int | None
     frequency: float | None = None
     ch_names: list[str] | None = None
+    ch_locs: tuple[tuple[float, ...], ...] | None = None
     mesh: str | None = None
     target_bins: int | None = None
     ctc_blank_idx: int | None = None
@@ -89,19 +92,33 @@ class BrainModelBuildContext:
                 f"ch_names has {len(self.ch_names)} entries but "
                 f"n_spatial_locations={self.n_spatial_locations}; they must match."
             )
+        if self.ch_locs is not None and len(self.ch_locs) != self.n_spatial_locations:
+            raise ValueError(
+                f"ch_locs has {len(self.ch_locs)} entries but "
+                f"n_spatial_locations={self.n_spatial_locations}; they must match."
+            )
 
     @property
     def chs_info(self) -> list[dict[str, tp.Any]] | None:
         """Channel metadata in braindecode/MNE ``chs_info`` form, or ``None``.
 
-        Returns a list of per-channel dicts (``{"ch_name": ...}``) mirroring
-        MNE's ``mne.Info["chs"]`` structure -- the format braindecode models
-        accept via their ``chs_info`` constructor argument (see
+        Returns a list of per-channel dicts (``{"ch_name": ...}``, plus a
+        12-element MNE ``"loc"`` vector when valid 3D ``ch_locs`` are provided)
+        mirroring MNE's ``mne.Info["chs"]`` structure -- the format braindecode
+        models accept via their ``chs_info`` constructor argument (see
         ``braindecode.models.base.EEGModuleMixin``).
         """
         if self.ch_names is None:
             return None
-        return [{"ch_name": name} for name in self.ch_names]
+        if self.ch_locs is None:
+            return [{"ch_name": name} for name in self.ch_names]
+        info: list[dict[str, tp.Any]] = []
+        for name, xyz in zip(self.ch_names, self.ch_locs):
+            entry: dict[str, tp.Any] = {"ch_name": name}
+            if len(xyz) >= 3 and all(math.isfinite(float(v)) for v in xyz[:3]):
+                entry["loc"] = [float(xyz[0]), float(xyz[1]), float(xyz[2])] + [0.0] * 9
+            info.append(entry)
+        return info
 
     @property
     def is_downstream(self) -> bool:
@@ -218,55 +235,66 @@ class BaseBrainModelConfig(BaseModelConfig):
 RequiredBuildField = tp.Literal["ch_names", "n_times", "sfreq"]
 
 
+class _BraindecodeFeaturesWrapper(nn.Module):
+    """Extracts encoder features via braindecode's native ``model(x, return_features=True)``."""
+
+    def __init__(
+        self,
+        model: nn.Module,
+        feature_key: tp.Literal["features", "embedding", "tokens"] = "features",
+    ) -> None:
+        super().__init__()
+        self.model = model
+        self.feature_key = feature_key
+
+    @property
+    def mapping(self) -> dict[str, str]:
+        inner = getattr(self.model, "mapping", None) or {}
+        return {k: f"model.{v}" for k, v in inner.items()}
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        out = self.model(x, return_features=True)
+        if isinstance(out, dict):
+            if self.feature_key in out and out[self.feature_key] is not None:
+                return tp.cast(torch.Tensor, out[self.feature_key])
+            return tp.cast(torch.Tensor, out["features"])
+        return tp.cast(torch.Tensor, out)
+
+
 # Base class for braindecode model configs (using kwargs pattern)
 class BaseBrainDecodeModel(BaseBrainModelConfig):
     """Base class for braindecode model configurations.
 
-    Subclasses set ``_MODEL_CLASS_PATH`` (e.g.
-    ``"braindecode.models.Labram"``) to resolve the underlying class lazily,
-    avoiding an unconditional braindecode import at module load time.
-    Subclasses that need custom resolution (e.g. optional-dependency
-    handling) can instead override ``_ensure_model_class`` directly.
+    Delegates directly to braindecode 2.1+'s ``EEGModuleMixin`` APIs for every
+    model in ``braindecode.models``:
 
-    The dynamic registration in :func:`_register_braindecode_models` sets
-    ``_MODEL_CLASS`` directly at import time for the common braindecode
-    models, which short-circuits the lazy path.
-
-    Parameters
-    ----------
-    kwargs : dict
-        Free-form keyword arguments forwarded to the braindecode model
-        constructor. Validated against the model's ``__init__`` signature at
-        config creation time.
-    from_pretrained_name : str or None
-        Optional HuggingFace Hub repository ID (e.g.
-        ``"braindecode/labram-pretrained"``).  When set, ``build()`` calls
-        ``_MODEL_CLASS.from_pretrained()`` instead of the regular constructor.
-    from_pretrained_revision : str or None
-        Hub revision (commit hash, branch or tag) of ``from_pretrained_name``.
-        ``None`` loads the latest revision, which a re-upload changes without
-        changing any config, hence any cache uid: pin a commit hash to make
-        the weights part of the config.
+    * **Context forwarding** -- forwards ``ctx.chs_info`` (after optional
+      ``channel_mapping`` via :func:`neuraltrain.models.common.remap_chs_info`)
+      and ``ctx.frequency`` (as ``sfreq``) whenever accepted by ``__init__``
+      and not pinned in ``kwargs``.
+    * **Native ``adapt_input``** -- when ``channel_strategy`` or ``adapt_sfreq``
+      is configured, delegates montage projection and in-model resampling to
+      ``EEGModuleMixin.adapt_input(...)``.
+    * **Multi-checkpoint Hub loading** -- ``pretrained_filename`` forwards
+      ``filename=...`` to ``from_pretrained()``.
+    * **Native headless encoder mode** -- when ``n_outputs=None`` (downstream
+      probing / LoRA presets) without legacy feature-return kwargs, constructs
+      the model natively headless (``n_outputs=None``) and reads
+      ``model(x, return_features=True)[feature_key]``.
     """
 
     _MODEL_CLASS: tp.ClassVar[tp.Any] = None
     _MODEL_CLASS_PATH: tp.ClassVar[str | None] = None
-    #: Which data-derived build inputs this braindecode model requires forwarded
-    #: from the context.  Members:
-    #:
-    #: * ``"ch_names"`` -- forward ``chs_info`` from the dataset's channel names
-    #:   (e.g. LaBraM, REVE);
-    #: * ``"n_times"`` -- forward ``n_times`` even on the pretrained path
-    #:   (non-pretrained builds always receive it);
-    #: * ``"sfreq"`` -- forward the sampling rate (``frequency`` -> braindecode
-    #:   ``sfreq``, e.g. models with a fixed spectral front end).
-    #:
-    #: Empty by default: most models take ``sfreq`` via config ``kwargs`` and
-    #: need neither channel names nor a pretrained-path ``n_times``.
     required_fields: tp.ClassVar[list[RequiredBuildField]] = []
     kwargs: dict[str, tp.Any] = {}
     from_pretrained_name: str | None = None
     from_pretrained_revision: str | None = None
+    pretrained_filename: str | None = None
+    channel_mapping: dict[str, str] | None = None
+    channel_strategy: str | None = None
+    channel_strategy_kwargs: dict[str, tp.Any] | None = None
+    adapt_sfreq: bool = False
+    feature_key: tp.Literal["features", "embedding", "tokens"] = "features"
 
     @classmethod
     def _ensure_model_class(cls) -> None:
@@ -285,18 +313,39 @@ class BaseBrainDecodeModel(BaseBrainModelConfig):
         module_name, attr = cls._MODEL_CLASS_PATH.rsplit(".", 1)
         cls._MODEL_CLASS = getattr(importlib.import_module(module_name), attr)
 
+    @classmethod
+    def _init_param_names(cls) -> frozenset[str]:
+        cls._ensure_model_class()
+        return frozenset(inspect.signature(cls._MODEL_CLASS.__init__).parameters)
+
+    def _map_chs_info(
+        self, chs_info: list[dict[str, tp.Any]] | None
+    ) -> list[dict[str, tp.Any]] | None:
+        if chs_info is None or not self.channel_mapping:
+            return chs_info
+        from .common import remap_chs_info
+
+        return remap_chs_info(chs_info, self.channel_mapping)
+
     def model_post_init(self, __context__: tp.Any) -> None:
         type(self)._ensure_model_class()
         super().model_post_init(__context__)
-        helpers.validate_kwargs(self._MODEL_CLASS, self.kwargs)
+        params = inspect.signature(self._MODEL_CLASS.__init__).parameters
+        placeholders: dict[str, tp.Any] = {
+            "n_chans": 1,
+            "n_times": 1,
+            "n_outputs": 1,
+            "sfreq": 1.0,
+        }
+        injected = {
+            k: v
+            for k, v in placeholders.items()
+            if k in params and params[k].default is inspect.Parameter.empty
+        }
+        helpers.validate_kwargs(self._MODEL_CLASS, injected | self.kwargs)
 
     def _construct(self, **kwargs: tp.Any) -> nn.Module:
-        """Instantiate the underlying braindecode model from raw kwargs.
-
-        Merges config ``kwargs`` with the build-time kwargs and dispatches to
-        either ``from_pretrained`` or the plain constructor.  Subclasses that
-        override :meth:`build` call this for the low-level instantiation.
-        """
+        """Instantiate the underlying braindecode model from raw kwargs."""
         type(self)._ensure_model_class()
         if overlap := set(self.kwargs) & set(kwargs):
             raise ValueError(
@@ -306,9 +355,13 @@ class BaseBrainDecodeModel(BaseBrainModelConfig):
         if self.from_pretrained_name is not None:
             if self.from_pretrained_revision is not None:
                 kwargs["revision"] = self.from_pretrained_revision
+            if self.pretrained_filename is not None and "filename" not in kwargs:
+                kwargs["filename"] = self.pretrained_filename
             return self._MODEL_CLASS.from_pretrained(self.from_pretrained_name, **kwargs)
         if self.from_pretrained_revision is not None:
             raise ValueError("from_pretrained_revision requires from_pretrained_name.")
+        if self.pretrained_filename is not None:
+            raise ValueError("pretrained_filename requires from_pretrained_name.")
         return self._MODEL_CLASS(**kwargs)  # type: ignore
 
     def _bd_shape_kwargs(
@@ -320,15 +373,10 @@ class BaseBrainDecodeModel(BaseBrainModelConfig):
         chs_info: list[dict[str, tp.Any]] | None,
         frequency: float | None,
     ) -> dict[str, tp.Any]:
-        """Map context values onto braindecode constructor kwarg names.
+        """Map context values onto braindecode constructor kwarg names."""
+        params = type(self)._init_param_names()
+        mapped_chs = self._map_chs_info(chs_info)
 
-        Single home for the neuraltrain -> braindecode renaming
-        (``n_spatial_locations`` -> ``n_chans``, ``n_temporal_samples`` ->
-        ``n_times``) plus the pretrained / downstream / ``chs_info`` / ``sfreq``
-        forwarding rules (see body).  Custom subclasses call this from their
-        ``build`` and adjust individual keys (e.g. a fixed or channel-reduced
-        ``n_chans``).
-        """
         bd_kwargs: dict[str, tp.Any] = {"n_chans": n_spatial_locations}
         if self.from_pretrained_name is not None:
             if "n_times" in self.required_fields:
@@ -337,20 +385,73 @@ class BaseBrainDecodeModel(BaseBrainModelConfig):
             bd_kwargs["n_times"] = n_temporal_samples
         if n_outputs is not None:
             bd_kwargs["n_outputs"] = n_outputs
+
+        defer_chs = (
+            self.from_pretrained_name is not None and self.channel_strategy is not None
+        )
         if "ch_names" in self.required_fields:
-            # Length vs n_spatial_locations is guaranteed by __post_init__.
-            assert chs_info is not None, (
+            assert mapped_chs is not None, (
                 f"{type(self).__name__} requires channel names (ctx.ch_names), "
                 "but none were provided."
             )
-            bd_kwargs["chs_info"] = chs_info
+            if "chs_info" not in self.kwargs and not defer_chs:
+                bd_kwargs["chs_info"] = mapped_chs
+        elif (
+            mapped_chs is not None
+            and not defer_chs
+            and "chs_info" in params
+            and "chs_info" not in self.kwargs
+        ):
+            bd_kwargs["chs_info"] = mapped_chs
+
+        defer_sfreq = self.from_pretrained_name is not None and self.adapt_sfreq
         if "sfreq" in self.required_fields:
             assert frequency is not None, (
                 f"{type(self).__name__} requires the sampling rate "
                 "(ctx.frequency), but none was provided."
             )
+            if "sfreq" not in self.kwargs and not defer_sfreq:
+                bd_kwargs["sfreq"] = frequency
+        elif (
+            frequency is not None
+            and not defer_sfreq
+            and "sfreq" in params
+            and "sfreq" not in self.kwargs
+        ):
             bd_kwargs["sfreq"] = frequency
+
         return bd_kwargs
+
+    def _uses_legacy_feature_flag(self) -> bool:
+        return any(
+            bool(self.kwargs.get(flag))
+            for flag in ("return_features", "return_encoder_output", "return_feature")
+        )
+
+    def _apply_adapt_input(
+        self,
+        model: nn.Module,
+        chs_info: list[dict[str, tp.Any]] | None,
+        frequency: float | None,
+    ) -> None:
+        if self.channel_strategy is None and not self.adapt_sfreq:
+            return
+        adapt = getattr(model, "adapt_input", None)
+        if not callable(adapt):
+            raise ValueError(
+                f"{type(model).__name__} does not support braindecode's adapt_input()."
+            )
+        adapt_kwargs: dict[str, tp.Any] = {}
+        if self.channel_strategy is not None:
+            adapt_kwargs["channel_strategy"] = self.channel_strategy
+            if self.channel_strategy_kwargs is not None:
+                adapt_kwargs["channel_strategy_kwargs"] = self.channel_strategy_kwargs
+            if chs_info is not None:
+                adapt_kwargs["chs_info"] = chs_info
+        if self.adapt_sfreq and frequency is not None:
+            adapt_kwargs["sfreq"] = frequency
+        if adapt_kwargs:
+            adapt(**adapt_kwargs)
 
     def build(
         self,
@@ -360,32 +461,57 @@ class BaseBrainDecodeModel(BaseBrainModelConfig):
         chs_info: list[dict[str, tp.Any]] | None = None,
         frequency: float | None = None,
     ) -> nn.Module:
-        """Build the braindecode model from context-named shape parameters.
+        """Build the braindecode model from context-named shape parameters."""
+        from braindecode.models.base import EEGModuleMixin
 
-        Parameters are named/typed like
-        :class:`BrainModelBuildContext` fields/properties, so the base
-        ``build_from_context`` injects them (``chs_info`` / ``frequency`` from
-        the matching context properties/fields).  Covers every auto-registered
-        braindecode model (EEGNet, Deep4Net, ShallowFBCSPNet, BIOT, ...);
-        custom configs (LaBraM, REVE, LUNA, BENDR) override this and reuse
-        :meth:`_bd_shape_kwargs` for the name mapping.
-        """
-        return self._construct(
-            **self._bd_shape_kwargs(
-                n_spatial_locations=n_spatial_locations,
-                n_temporal_samples=n_temporal_samples,
-                n_outputs=n_outputs,
-                chs_info=chs_info,
-                frequency=frequency,
-            )
+        mapped_chs = self._map_chs_info(chs_info)
+        bd_kwargs = self._bd_shape_kwargs(
+            n_spatial_locations=n_spatial_locations,
+            n_temporal_samples=n_temporal_samples,
+            n_outputs=n_outputs,
+            chs_info=mapped_chs,
+            frequency=frequency,
         )
+
+        want_features = (
+            n_outputs is None
+            and not self._uses_legacy_feature_flag()
+            and "n_outputs" not in self.kwargs
+        )
+        type(self)._ensure_model_class()
+        is_eeg_mixin = isinstance(self._MODEL_CLASS, type) and issubclass(
+            self._MODEL_CLASS, EEGModuleMixin
+        )
+
+        stripped_fallback = False
+        if want_features and self.from_pretrained_name is None:
+            if is_eeg_mixin:
+                try:
+                    model = self._construct(**(bd_kwargs | {"n_outputs": None}))
+                except (TypeError, ValueError):
+                    model = self._construct(**(bd_kwargs | {"n_outputs": 1}))
+                    if isinstance(getattr(model, "final_layer", None), nn.Module):
+                        model.final_layer = nn.Identity()  # type: ignore[assignment]
+                        stripped_fallback = True
+            else:
+                params = type(self)._init_param_names()
+                extra = {"n_outputs": 1} if "n_outputs" in params else {}
+                model = self._construct(**(bd_kwargs | extra))
+                if isinstance(getattr(model, "final_layer", None), nn.Module):
+                    model.final_layer = nn.Identity()  # type: ignore[assignment]
+                    stripped_fallback = True
+        else:
+            model = self._construct(**bd_kwargs)
+
+        self._apply_adapt_input(model, mapped_chs, frequency)
+
+        if want_features and not stripped_fallback and isinstance(model, EEGModuleMixin):
+            return _BraindecodeFeaturesWrapper(model, feature_key=self.feature_key)
+        return model
 
 
 def _register_braindecode_models() -> None:
-    """Register per-model config classes for all braindecode models.
-
-    Called at import time only when braindecode is installed.
-    """
+    """Register per-model config classes for all ``nn.Module`` models in braindecode."""
     with warnings.catch_warnings():
         warnings.filterwarnings(
             "ignore", "Montage name 'standard_1020' is deprecated", FutureWarning
@@ -394,11 +520,14 @@ def _register_braindecode_models() -> None:
         from braindecode.models import __all__ as bd_models
 
     for name in bd_models:
+        obj = getattr(braindecode.models, name, None)
+        if not (isinstance(obj, type) and issubclass(obj, nn.Module)):
+            continue
         cls: type[BaseBrainDecodeModel] = pydantic.create_model(  # type: ignore[assignment]
             name,
             __base__=BaseBrainDecodeModel,
         )
-        cls._MODEL_CLASS = getattr(braindecode.models, name)  # type: ignore[attr-defined]
+        cls._MODEL_CLASS = obj  # type: ignore[attr-defined]
         globals()[name] = cls
 
 

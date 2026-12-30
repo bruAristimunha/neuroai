@@ -56,6 +56,7 @@ from . import signaljepa as _signaljepa  # noqa: F401
 from . import simpleconv as _simpleconv  # noqa: F401
 from . import simplerconv as _simplerconv  # noqa: F401
 from . import sit as _sit  # noqa: F401
+from . import spd_learn as _spd_learn  # noqa: F401
 from . import steegformer as _steegformer  # noqa: F401
 from . import swift as _swift  # noqa: F401
 from . import transformer as _transformer  # noqa: F401
