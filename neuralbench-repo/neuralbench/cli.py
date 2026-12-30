@@ -114,6 +114,7 @@ def run_benchmark(
     overrides: tp.Mapping[str, tp.Any] | None = None,
     cv: str | None = None,
     sweep: list[str] | None = None,
+    experiments_per_job: int | tp.Literal["all"] = 1,
 ) -> list[dict[str, tp.Any]]:
     """Run one or more NeuralBench experiments from Python.
 
@@ -191,6 +192,10 @@ def run_benchmark(
         axes (``"train_qty"``, ``"snr"``, ``"channels"``, ``"spatial"`` for fMRI) are
         reduced to robustness scores, sensitivity axes compared with the unchanged run
         (``neuralbench.sweep``).
+    experiments_per_job : int or "all"
+        Experiments run one after the other in each scheduler job, so a large
+        grid needs fewer jobs; ``"all"`` packs every pending experiment into one.
+        Each experiment still caches on its own.
 
     Returns
     -------
@@ -251,6 +256,7 @@ def run_benchmark(
             debug=debug,
             device=device,
             sweep_axes=sweep or [],
+            experiments_per_job=experiments_per_job,
         )
         if not plot_cached:
             agg.prepare()
@@ -479,6 +485,12 @@ def run_benchmark_cli() -> None:
         ),
     )
     parser.add_argument(
+        "--experiments-per-job",
+        default=1,  # an int or "all", validated by BenchmarkAggregator
+        metavar="N",
+        help="Experiments per scheduler job, or 'all' for a single job (default: 1).",
+    )
+    parser.add_argument(
         "--dataset",
         type=str,
         default=None,
@@ -553,6 +565,7 @@ def run_benchmark_cli() -> None:
             else registry.load_yaml_config(Path(args.overrides)),
             cv=args.cv,
             sweep=args.sweep,
+            experiments_per_job=args.experiments_per_job,
         )
     # what the user fixes, not the code: a message, not a traceback
     except (UnreleasedDatasetError, MissingRequirementError, ConfigNotFoundError) as err:
