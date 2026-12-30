@@ -21,6 +21,7 @@ Only what users notice: breaking changes (with what to change), notable features
 - `--overrides YAML` and `run_benchmark(overrides=...)` apply dotted-key or nested config overrides last to every experiment, like `evaluate_model(overrides=...)`, which now goes through the same `build_experiment_configs(overrides=...)` (#358).
 - `--cv {cross_subject,cross_session,within_session}` (`run_benchmark(cv=...)`) evaluates on the folds of MOABB's cross-subject, cross-session or within-session splitters instead of the task's split, as `CrossValidationSplit` presets: the folds are counted on each dataset's events when the configs are built, each runs once on the first grid seed, results carry a `fold` column and tables report the spread across folds (#356).
 - `--experiments-per-job N` (or `all`) packs pending experiments into `ceil(n / N)` scheduler jobs, one sweep per resource request; each experiment still caches on its own (#360).
+- `--optuna N [--optuna-batch K]` (`run_benchmark(optuna_trials=...)`) tunes each task/model/dataset with `N` Optuna TPE trials over `defaults/search_space.yaml` (a task's `search_space.yaml` overrides keys), run and cached as ordinary experiments, ranked on the validation monitor and pruned early through optuna-integration's `PyTorchLightningPruningCallback`; studies are journal files under `<SAVE_DIR>/optuna` and resume on re-run. `optuna` is a new optional extra. Experiment results carry the best validation score under the `trainer_config.monitor` key (#357).
 
 ### neuralfetch
 
