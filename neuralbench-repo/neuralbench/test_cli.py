@@ -171,6 +171,54 @@ def test_run_benchmark_cli_reads_overrides_from_yaml(
     assert ConfDict(captured["overrides"]).flat() == {"data.neuro.filter": [4.0, 40.0]}
 
 
+@pytest.mark.parametrize("debug, folds", [(False, [0, 1, 2]), (True, [0])])
+def test_run_benchmark_cv_sweeps_each_datasets_folds_on_one_seed(
+    monkeypatch: pytest.MonkeyPatch,
+    patch_config: Callable[..., None],
+    debug: bool,
+    folds: list[int],
+) -> None:
+    captured: dict[str, tp.Any] = {}
+
+    class _FakeAggregator:
+        experiments: list[tp.Any] = []
+
+        def __init__(self, experiments: list[ConfDict], **_: tp.Any) -> None:
+            captured["experiments"] = experiments
+
+        def prepare(self) -> None:
+            pass
+
+    monkeypatch.setattr("neuralbench.main.BenchmarkAggregator", _FakeAggregator)
+    # counting the folds loads the study's events, tested on real ones below
+    monkeypatch.setattr(experiment_config, "_apply_cv_overlay", lambda config, cv: 3)
+    patch_config(WANDB_HOST="", SLURM_PARTITION="dummy")
+    cli.run_benchmark("eeg", "motor_imagery", cv="cross_subject", debug=debug)
+    exps = captured["experiments"]
+    assert [e["data.study.split.fold"] for e in exps] == folds
+    assert {e["seed"] for e in exps} == {33}
+
+
+def test_cv_overlay_counts_the_folds_on_the_events(test2024eeg_path: tp.Any) -> None:
+    def config() -> ConfDict:
+        source = {"name": "Test2024Eeg", "path": str(test2024eeg_path)}
+        split = {"name": "SklearnSplit", "valid_split_ratio": 0.1}
+        study = {"source": source, "split": split}
+        return ConfDict({"data": {"trigger_event_type": "Word", "study": study}})
+
+    cross_subject = config()
+    assert experiment_config._apply_cv_overlay(cross_subject, "cross_subject") == 3
+    split = cross_subject["data.study.split"]
+    assert split["name"] == "CrossValidationSplit" and "test_split_ratio" not in split
+    assert (split["split_by"], split["event_types"], split["valid_split_ratio"]) == (
+        "subject",
+        "Word",
+        0.1,
+    )
+    with pytest.raises(ValueError, match="--cv cross_session gives no fold"):
+        experiment_config._apply_cv_overlay(config(), "cross_session")  # one session each
+
+
 @pytest.mark.parametrize("cluster", [None, "auto"])
 def test_warn_slurm_partition(
     monkeypatch: pytest.MonkeyPatch,

@@ -112,6 +112,7 @@ def run_benchmark(
     download: bool = False,
     plot_cached: bool = False,
     overrides: tp.Mapping[str, tp.Any] | None = None,
+    cv: str | None = None,
     sweep: list[str] | None = None,
 ) -> list[dict[str, tp.Any]]:
     """Run one or more NeuralBench experiments from Python.
@@ -177,6 +178,13 @@ def run_benchmark(
         (after the debug and prepare overlays), as in
         :func:`~neuralbench.evaluate_model`.  Overridden values change the cache
         keys, so the runs are cached apart.
+    cv : str or None
+        Evaluate on cross-validation folds instead of the task's split:
+        ``"cross_subject"``, ``"cross_session"`` or ``"within_session"``, the
+        folds of MOABB's splitters (see ``experiment_config.CV_SCHEMES``).  The
+        folds are counted on each dataset's events when the configs are built.
+        Each fold runs once, with the first grid seed, so tables report the
+        spread across folds.
     sweep : list of str or None
         Axes of ``defaults/sweep/``, or groups of them
         (``neuralbench.sweep.AXIS_GROUPS``), each swept on its own: degradation
@@ -221,6 +229,7 @@ def run_benchmark(
         download=download,
         quiet=plot_cached,
         overrides=overrides,
+        cv=cv,
         sweep=sweep,
     )
     suite = registry.selected_suite(device, task, dataset)
@@ -462,6 +471,14 @@ def run_benchmark_cli() -> None:
         ),
     )
     parser.add_argument(
+        "--cv",
+        choices=("cross_subject", "cross_session", "within_session"),
+        help=(
+            "Evaluate on the folds of a cross-validation scheme (those of MOABB's "
+            "splitters) instead of the task's split, one run per fold."
+        ),
+    )
+    parser.add_argument(
         "--dataset",
         type=str,
         default=None,
@@ -534,6 +551,7 @@ def run_benchmark_cli() -> None:
             overrides=None
             if args.overrides is None
             else registry.load_yaml_config(Path(args.overrides)),
+            cv=args.cv,
             sweep=args.sweep,
         )
     # what the user fixes, not the code: a message, not a traceback

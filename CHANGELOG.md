@@ -9,6 +9,7 @@ Only what users notice: breaking changes (with what to change), notable features
 - **Breaking:** Samples are half-open bins `[start + k/f, start + (k+1)/f)` filled by midpoint: outputs can move by one sample at window edges (#470, 473).
 - Audio features are resampled with torchaudio (less memory at drift-corrected rates); their caches are recomputed (#499).
 - `MneRaw.raw_preprocessing` applies functions, given as `RawTransform`s (a dotted import path and keyword `params`), to each loaded `Raw` before channel picking and the extractor's own steps, e.g. a custom re-reference or `mne.preprocessing.compute_current_source_density`. Each function's source code is part of the cache uid, so editing it re-runs the extraction; extractors without it keep their cache uids (#359).
+- `CrossValidationSplit` materializes one fold of a cross-validation as the `split` column: leave-one-group-out or (stratified) k-fold over the values of `split_by`, optionally within groups of other columns (`within`), with validation drawn from the training values, `valid_split_ratio` being a ratio of the fold's group as in `SklearnSplit` (#356).
 
 ### neuralbench
 
@@ -18,6 +19,7 @@ Only what users notice: breaking changes (with what to change), notable features
 - With `CLUSTER: null`, `run_benchmark` and the CLI raise once every experiment has run if any of them failed, listing their run folders, instead of exiting 0 (#365).
 - The `dummy` baseline runs on dense targets (`emg pose`), and `--debug` on `p3 hoffmann2008` and `motor_imagery zhou2016` / `wei2022a` (#365).
 - `--overrides YAML` and `run_benchmark(overrides=...)` apply dotted-key or nested config overrides last to every experiment, like `evaluate_model(overrides=...)`, which now goes through the same `build_experiment_configs(overrides=...)` (#358).
+- `--cv {cross_subject,cross_session,within_session}` (`run_benchmark(cv=...)`) evaluates on the folds of MOABB's cross-subject, cross-session or within-session splitters instead of the task's split, as `CrossValidationSplit` presets: the folds are counted on each dataset's events when the configs are built, each runs once on the first grid seed, results carry a `fold` column and tables report the spread across folds (#356).
 
 ### neuralfetch
 
