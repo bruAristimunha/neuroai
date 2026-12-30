@@ -283,6 +283,7 @@ def run_benchmark(
             )
             if not debug:  # which would run them here, outside the try below
                 agg.prepare()
+                agg.wait_packed()  # else run() below would train them again
             results: list[dict[str, tp.Any] | None] = []
             for experiment in agg.experiments:
                 try:

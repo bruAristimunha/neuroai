@@ -216,6 +216,23 @@ def test_run_benchmark_cv_sweeps_each_datasets_folds_on_one_seed(
     assert {e["seed"] for e in exps} == {33}
 
 
+def test_cv_folds_are_counted_on_the_overridden_study(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def _count(config: ConfDict, cv: str) -> int:
+        return config["data.study.source.query"].count("|") + 1
+
+    monkeypatch.setattr(experiment_config, "_apply_cv_overlay", _count)
+    configs = experiment_config.build_experiment_configs(
+        "eeg",
+        "motor_imagery",
+        cv="cross_subject",
+        overrides={"data.study.source.query": "a | b | c"},
+        quiet=True,
+    )
+    assert [c["data.study.split.fold"] for c in configs] == [0, 1, 2]
+
+
 def test_cv_folds_run_once_per_sweep_level(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(experiment_config, "_apply_cv_overlay", lambda config, cv: 3)
     configs = experiment_config.build_experiment_configs(

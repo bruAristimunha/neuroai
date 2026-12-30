@@ -115,6 +115,38 @@ def test_optuna_runs_do_not_validate_before_training() -> None:
         assert trainer.fit.call_count == 1
 
 
+def test_packed_trials_are_waited_for_before_their_results_are_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, patch_config: tp.Callable[..., None]
+) -> None:
+    """Read too early, a trial has no result yet and would train a second time."""
+    from .cli import run_benchmark
+
+    patch_config(WANDB_HOST="", SLURM_PARTITION="dummy", SAVE_DIR=str(tmp_path))
+    calls: list[str] = []
+
+    class _Result:
+        def run(self) -> dict[str, float]:
+            calls.append("read")
+            return {"val/bal_acc": 0.5}
+
+    class _FakeAggregator:
+        def __init__(self, experiments: list[tp.Any], **kwargs: tp.Any) -> None:
+            assert kwargs["experiments_per_job"] == 2
+            self.experiments = [_Result() for _ in experiments]
+
+        def prepare(self) -> None:
+            calls.append("submit")
+
+        def wait_packed(self) -> None:
+            calls.append("wait")
+
+    monkeypatch.setattr("neuralbench.main.BenchmarkAggregator", _FakeAggregator)
+    run_benchmark(
+        "eeg", "motor_imagery", optuna_trials=2, optuna_batch=2, experiments_per_job=2
+    )
+    assert calls == ["submit", "wait", "read", "read"]
+
+
 def test_optuna_needs_its_extra(
     monkeypatch: pytest.MonkeyPatch, patch_config: tp.Callable[..., None]
 ) -> None:
@@ -240,6 +272,9 @@ def test_run_benchmark_optuna_gives_each_trial_its_own_run(
             self.experiments = [_Result() for _ in experiments]
 
         def prepare(self) -> None:
+            pass
+
+        def wait_packed(self) -> None:
             pass
 
     monkeypatch.setattr("neuralbench.main.BenchmarkAggregator", _FakeAggregator)
