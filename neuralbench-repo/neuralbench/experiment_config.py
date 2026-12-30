@@ -505,6 +505,7 @@ def prepare_task_configs(
     retry: bool = False,
     max_neuro_hours_per_epoch: float | None = None,
     cv: str | None = None,
+    overrides: tp.Mapping[str, tp.Any] | None = None,
     cluster: str | None | EllipsisType = ...,
     skip_download_errors: bool = False,
 ) -> list[ConfDict]:
@@ -596,6 +597,8 @@ def prepare_task_configs(
                 if prepare:
                     _apply_prepare_overlay(cell)
                 _apply_mode_cluster(cell, debug=debug, prepare=prepare, cluster=cluster)
+                if overrides:  # for what reads the study here, e.g. its download
+                    cell.update(dict(overrides))
                 if not download:
                     cell_grid = grid
                     if cv is not None:
@@ -836,6 +839,7 @@ def build_experiment_configs(
                     retry=retry,
                     max_neuro_hours_per_epoch=max_neuro_hours_per_epoch,
                     cv=cv,
+                    overrides=overrides,
                     cluster=cluster,
                     skip_download_errors=many_downloads,
                 )
