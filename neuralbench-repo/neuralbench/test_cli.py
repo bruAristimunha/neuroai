@@ -132,6 +132,45 @@ def test_run_benchmark_raises_when_local_runs_fail(
     assert seeds == [33, 34, 35]
 
 
+def test_run_benchmark_overrides_survive_the_debug_overlay(
+    monkeypatch: pytest.MonkeyPatch, patch_config: Callable[..., None]
+) -> None:
+    captured: dict[str, tp.Any] = {}
+
+    class _FakeAggregator:
+        experiments: list[tp.Any] = []
+
+        def __init__(self, experiments: list[ConfDict], **_: tp.Any) -> None:
+            captured["experiments"] = experiments
+
+        def prepare(self) -> None:
+            pass
+
+    monkeypatch.setattr("neuralbench.main.BenchmarkAggregator", _FakeAggregator)
+    patch_config(WANDB_HOST="", SLURM_PARTITION="dummy")
+    overrides = {"trainer_config.n_epochs": 7, "data": {"neuro": {"filter": [4.0, 40.0]}}}
+    cli.run_benchmark("eeg", "motor_imagery", debug=True, overrides=overrides)
+    for cfg in captured["experiments"]:
+        assert cfg["trainer_config.n_epochs"] == 7
+        assert cfg["data.neuro.filter"] == [4.0, 40.0]
+
+
+def test_run_benchmark_cli_reads_overrides_from_yaml(
+    monkeypatch: pytest.MonkeyPatch, patch_config: Callable[..., None], tmp_path: Path
+) -> None:
+    patch_config(WANDB_HOST="", SLURM_PARTITION="dummy")
+    path = tmp_path / "filter.yaml"
+    path.write_text("data.neuro.filter: [4.0, 40.0]\n")
+    captured: dict[str, tp.Any] = {}
+    monkeypatch.setattr(
+        "neuralbench.cli.run_benchmark", lambda **kwargs: captured.update(kwargs)
+    )
+    argv = ["neuralbench", "eeg", "motor_imagery", "--overrides", str(path)]
+    monkeypatch.setattr("sys.argv", argv)
+    cli.run_benchmark_cli()
+    assert ConfDict(captured["overrides"]).flat() == {"data.neuro.filter": [4.0, 40.0]}
+
+
 @pytest.mark.parametrize("cluster", [None, "auto"])
 def test_warn_slurm_partition(
     monkeypatch: pytest.MonkeyPatch,

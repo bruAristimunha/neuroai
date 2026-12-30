@@ -639,6 +639,7 @@ def build_experiment_configs(
     prepare: bool = False,
     download: bool = False,
     quiet: bool = False,
+    overrides: tp.Mapping[str, tp.Any] | None = None,
     cluster: str | None | EllipsisType = ...,
     sweep: list[str] | None = None,
 ) -> list[ConfDict]:
@@ -799,6 +800,11 @@ def build_experiment_configs(
             configs = [c for c in configs if not _cannot_lora(c)]
     if selection and not configs:
         raise ValueError("No experiment left for this selection; see the warnings above.")
+    if overrides:
+        # Last, because the debug and prepare overlays run after a model config
+        # is merged and would otherwise silently revert an override.
+        for config in configs:
+            config.update(dict(overrides))
     return configs
 
 
