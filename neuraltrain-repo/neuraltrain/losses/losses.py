@@ -456,10 +456,17 @@ class MaskedBCEWithLogitsLoss(nn.Module):
         self.pos_weight = pos_weight
 
     def forward(self, preds: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
-        if preds.ndim == 3 and preds.shape[1] == 1 and target.ndim == 2:
-            preds = preds.squeeze(1)
-        elif target.ndim == 3 and target.shape[1] == 1 and preds.ndim == 2:
+        if (
+            target.ndim == 3
+            and target.shape[1] == 1
+            and (preds.ndim == 2 or preds.shape[-1] == 1 or preds.shape[1] == 1)
+        ):
             target = target.squeeze(1)
+        if preds.ndim == 3 and target.ndim == 2:
+            if preds.shape[1] == 1:
+                preds = preds.squeeze(1)
+            elif preds.shape[-1] == 1:
+                preds = preds.squeeze(-1)
         valid = ~torch.isnan(target) & (target != self.ignore_index)
         if not valid.any():
             return preds.sum() * 0.0

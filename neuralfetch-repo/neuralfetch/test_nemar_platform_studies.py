@@ -636,7 +636,7 @@ def test_bidsemg_prefers_gesture_columns_and_skips_boundary_rows(tmp_path: Path)
             },
         ]
     ).to_csv(h_root / "sub-01_task-gesture12_events.tsv", sep="\t", index=False)
-    ev_h = hyser._load_timeline_events({"subject": "01", "task": "gesture12"})
+    ev_h = hyser._load_timeline_events(list(hyser.iter_timelines())[0])
     act_h = ev_h[ev_h["type"] == "Action"]
     assert act_h["code"].tolist() == [12]
     assert act_h["description"].tolist() == ["pinch"]
@@ -657,6 +657,6 @@ def test_bidsemg_prefers_gesture_columns_and_skips_boundary_rows(tmp_path: Path)
             },
         ]
     ).to_csv(m_root / "sub-01_task-iso_events.tsv", sep="\t", index=False)
-    ev_m = mal._load_timeline_events({"subject": "01", "task": "iso"})
+    ev_m = mal._load_timeline_events(list(mal.iter_timelines())[0])
     act_m = ev_m[ev_m["type"] == "Action"]
     assert act_m["code"].tolist() == [7, 7]

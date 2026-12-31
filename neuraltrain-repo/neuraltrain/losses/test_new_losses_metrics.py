@@ -74,6 +74,11 @@ def test_masked_bce_with_logits_loss() -> None:
     )
     torch.testing.assert_close(loss, expected)
 
+    # Also support (B, T, 1) channel-last scalar logits with (B, T) or (B, 1, T) targets
+    preds_last = torch.tensor([[[2.0], [-2.0], [100.0]]], requires_grad=True)
+    torch.testing.assert_close(loss_fn(preds_last, target), expected)
+    torch.testing.assert_close(loss_fn(preds_last, target.unsqueeze(1)), expected)
+
     # All masked positions -> differentiable zero
     all_masked = loss_fn(preds, torch.full((1, 3), -1.0))
     assert all_masked.item() == 0.0
