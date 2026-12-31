@@ -224,3 +224,27 @@ def test_brain_module_passes_neuro_variants_to_models_reading_them():
         torch.testing.assert_close(
             module.model_forward(batch), torch.full((2, 2), expected)
         )
+
+
+def test_brain_module_bce_with_logits_casts_long_targets_and_clamps():
+    batch = Batch(
+        segments=_make_segments()[[0, 0]],
+        data={
+            "neuro": torch.tensor([[[1.0, -1.0, 0.5]], [[-0.5, 1.5, 0.0]]]),
+            "target": torch.tensor([[2, 0, 1], [0, 3, 0]], dtype=torch.long),
+            "subject_id": torch.zeros(2, 1, dtype=torch.long),
+        },
+    )
+    loss_fn = nn.BCEWithLogitsLoss(pos_weight=torch.tensor([2.0, 1.5, 1.0]))
+    module = BrainModule(
+        model=_Model(),
+        loss=loss_fn,
+        metrics={},
+        lightning_optimizer_config=None,
+    )
+    loss = module.training_step(batch, 0)
+    expected = loss_fn(
+        batch.data["neuro"].squeeze(1),
+        torch.tensor([[1.0, 0.0, 1.0], [0.0, 1.0, 0.0]]),
+    )
+    torch.testing.assert_close(loss, expected)

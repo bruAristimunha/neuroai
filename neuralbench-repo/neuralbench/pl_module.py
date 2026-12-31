@@ -519,7 +519,9 @@ class BrainModule(pl.LightningModule):
                 loss = self.loss(loss_pred, loss_true)
         else:
             if isinstance(self.loss, nn.BCEWithLogitsLoss):
-                y_true = y_true.clamp(max=1.0)
+                y_true = y_true.to(y_pred.dtype).clamp(max=1.0)
+                loss_true = y_true
+                metric_true = y_true
 
             if y_pred.ndim == 3 and y_true.ndim == 2:
                 if self._output_layout == "time_major":
@@ -632,6 +634,8 @@ class BrainModule(pl.LightningModule):
                 # Every frame unlabelled: a zero still attached to the graph.
                 loss = loss_pred.sum()
             else:
+                if isinstance(self.loss, nn.BCEWithLogitsLoss):
+                    loss_true = loss_true.to(loss_pred.dtype)
                 loss = self.loss(loss_pred, loss_true)
 
         if isinstance(loss, dict):  # named terms and their "total" (e.g. MultiLoss)

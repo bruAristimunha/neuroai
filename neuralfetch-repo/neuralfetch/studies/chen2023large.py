@@ -19,6 +19,22 @@ from neuralset.events import study
 from .tuh_eeg import _fix_ch_name
 
 
+_EMOTION_CATEGORIES = CategoricalDtype(
+    categories=[
+        "anger",
+        "fear",
+        "disgust",
+        "sadness",
+        "neutral",
+        "amusement",
+        "tenderness",
+        "inspiration",
+        "joy",
+    ],
+    ordered=True,
+)
+
+
 class Chen2023Large(study.Study):
     """FACED: EEG responses to emotion-eliciting video clips.
 
@@ -125,8 +141,20 @@ class Chen2023Large(study.Study):
         stim_df = self._load_stimulus_events(timeline)
         return pd.concat([eeg_df, stim_df]).reset_index(drop=True)
 
+    def _is_bids_layout(self) -> bool:
+        dl = self.path / "download"
+        return not (dl / "Data").is_dir() and (dl / "sub-000").is_dir()
+
     def _get_filename(self, filetype: str, timeline: dict[str, tp.Any]) -> Path:
         file_dir = self.path / "download"
+        if self._is_bids_layout():
+            bids_subj = f"sub-{str(timeline['subject']).removeprefix('sub')}"
+            eeg_dir = file_dir / bids_subj / "eeg"
+            match filetype:
+                case "eeg":
+                    return eeg_dir / f"{bids_subj}_task-watchingVideoClips_eeg.bdf"
+                case "events":
+                    return eeg_dir / f"{bids_subj}_task-watchingVideoClips_events.tsv"
         match filetype:
             case "eeg":
                 file_dir = file_dir / "Data" / timeline["subject"]
@@ -159,6 +187,34 @@ class Chen2023Large(study.Study):
         return raw
 
     def _load_stimulus_events(self, timeline: dict[str, tp.Any]) -> pd.DataFrame:
+        if self._is_bids_layout():
+            raw_ev = pd.read_csv(
+                self._get_filename("events", timeline),
+                sep="\t",
+                na_values=["n/a", "NA", ""],
+            )
+            clips = raw_ev[raw_ev["video_index"].notna()].copy()
+            desc = (
+                clips["emotion_label"]
+                .astype(str)
+                .str.strip()
+                .str.lower()
+                .replace({"\\": "neutral"})
+                .astype(_EMOTION_CATEGORIES)
+            )
+            return pd.DataFrame(
+                {
+                    "video_index": clips["video_index"].astype(int).astype(str).values,
+                    "type": "Stimulus",
+                    "start": clips["onset"].astype(float).values,
+                    "duration": clips["duration"].astype(float).values,
+                    "video_title": clips["trial_type"].astype(str).str.strip().values,
+                    "valence": clips["binary_label"].astype(str).str.strip().str.lower().values,
+                    "description": desc.values,
+                    "code": desc.cat.codes.values,
+                }
+            )
+
         annots = mne.read_annotations(self._get_filename("events", timeline))
         annots_df = annots.to_data_frame(time_format=None)
 
@@ -237,23 +293,9 @@ class Chen2023Large(study.Study):
             "Targeted Emotion": "description",
         }
         stim_df = stim_df.rename(columns=rename_cols)
-        EmotionCategories = CategoricalDtype(
-            categories=[
-                "anger",
-                "fear",
-                "disgust",
-                "sadness",
-                "neutral",
-                "amusement",
-                "tenderness",
-                "inspiration",
-                "joy",
-            ],
-            ordered=True,
-        )
         stim_df["description"] = (
             stim_df["description"].str.lower().replace("\\", "neutral")
-        ).astype(EmotionCategories)
+        ).astype(_EMOTION_CATEGORIES)
         stim_df["valence"] = stim_df["valence"].str.lower()
         stim_df["label"] = stim_df["description"].cat.codes
         stim_df["duration"] = stim_df["duration"].astype(float)

@@ -118,12 +118,16 @@ class Dan2023Bids(study.Study):
         )
         zenodo.download(overwrite=overwrite)
 
+    def _is_chb_rest_layout(self) -> bool:
+        root = self.path / "download" / "BIDS_CHB-MIT"
+        return not (root / "sub-01").is_dir() and (root / "sub-chb01").is_dir()
+
     def _get_bids_path(self, timeline: dict[str, tp.Any]) -> BIDSPath:
         """Returns the BIDS path for a study"""
         tl = timeline
         bids_path = BIDSPath(
             subject=tl["subject"],
-            session=tl["session"],
+            session=tl.get("session") or None,
             task=tl["task"],
             run=tl["run"],
             root=self.path / "download" / "BIDS_CHB-MIT",
@@ -132,6 +136,26 @@ class Dan2023Bids(study.Study):
         return bids_path
 
     def iter_timelines(self):
+        if self._is_chb_rest_layout():
+            root = self.path / "download" / "BIDS_CHB-MIT"
+            for sub_dir in sorted(p for p in root.iterdir() if p.is_dir() and p.name.startswith("sub-")):
+                eeg_dir = sub_dir / "eeg"
+                if not eeg_dir.is_dir():
+                    continue
+                subj = sub_dir.name.removeprefix("sub-")
+                edfs = sorted(
+                    eeg_dir.glob(f"sub-{subj}_task-*_run-*_eeg.edf"),
+                    key=lambda p: int(p.stem.split("_run-")[1].split("_")[0]),
+                )
+                for edf in edfs:
+                    parts = dict(part.split("-", 1) for part in edf.stem.split("_") if "-" in part)
+                    yield dict(
+                        subject=subj,
+                        run=parts["run"],
+                        task=parts["task"],
+                    )
+            return
+
         for sub_id, sessions in self._SUBJECT_RUNS.items():
             for ii, runs in enumerate(sessions, 1):
                 ses_id = f"{ii:02d}"
@@ -142,20 +166,36 @@ class Dan2023Bids(study.Study):
                     )
 
     def _load_timeline_events(self, timeline: dict[str, tp.Any]) -> pd.DataFrame:
-        bids_path = self._get_bids_path(timeline)
-        bids_path.update(suffix="events")
+        if self._is_chb_rest_layout():
+            tl = timeline
+            ev_path = (
+                self.path
+                / "download"
+                / "BIDS_CHB-MIT"
+                / f"sub-{tl['subject']}"
+                / "eeg"
+                / f"sub-{tl['subject']}_task-{tl['task']}_run-{tl['run']}_events.tsv"
+            )
+        else:
+            bids_path = self._get_bids_path(timeline)
+            bids_path.update(suffix="events", extension=".tsv")
+            ev_path = bids_path.fpath
 
-        events = pd.read_csv(bids_path.fpath, sep="\t")
-        events.rename(columns={"onset": "start"}, inplace=True)
-        events["state"] = events["eventType"].map(
-            lambda x: "seiz" if x.startswith("sz") else x
-        )
-        events["type"] = "Seizure"
-        events = events[["type", "start", "duration", "state"]]
+        if ev_path.exists():
+            events = pd.read_csv(ev_path, sep="\t")
+            events.rename(columns={"onset": "start"}, inplace=True)
+            col = "eventType" if "eventType" in events.columns else "trial_type"
+            events["state"] = events[col].astype(str).map(
+                lambda x: "seiz" if x.startswith("sz") or x.lower() == "seizure" else x
+            )
+            events["type"] = "Seizure"
+            events = events[["type", "start", "duration", "state"]]
 
-        # Neuralset convention: remove "background" events as they correspond to no event.
-        # Instead, use events transforms to add them back if desired.
-        events = events[events.state != "bckg"]
+            # Neuralset convention: remove "background" events as they correspond to no event.
+            # Instead, use events transforms to add them back if desired.
+            events = events[events.state != "bckg"]
+        else:
+            events = pd.DataFrame(columns=["type", "start", "duration", "state"])
 
         info = study.SpecialLoader(method=self._load_raw, timeline=timeline).to_json()
         eeg = dict(type="Eeg", filepath=info, start=0)
@@ -165,7 +205,19 @@ class Dan2023Bids(study.Study):
 
     def _load_raw(self, timeline: dict[str, tp.Any]) -> mne.io.RawArray:
         # not read_raw_bids: its sidecar .lock files fail EACCES on a shared copy
-        raw = mne.io.read_raw_edf(self._get_bids_path(timeline).fpath, verbose=False)
+        if self._is_chb_rest_layout():
+            tl = timeline
+            edf_path = (
+                self.path
+                / "download"
+                / "BIDS_CHB-MIT"
+                / f"sub-{tl['subject']}"
+                / "eeg"
+                / f"sub-{tl['subject']}_task-{tl['task']}_run-{tl['run']}_eeg.edf"
+            )
+        else:
+            edf_path = self._get_bids_path(timeline).update(suffix="eeg", extension=".edf").fpath
+        raw = mne.io.read_raw_edf(edf_path, verbose=False)
         # EEG uses a double banana bipolar montage
         mne.rename_channels(
             raw.info, mapping=lambda x: x.replace("FP", "Fp").replace("Z", "z")

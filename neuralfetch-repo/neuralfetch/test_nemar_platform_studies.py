@@ -520,3 +520,73 @@ def test_open_external_spikes_and_sleep_and_meg_synthetic(tmp_path: Path) -> Non
     df_lib = libri.run()
     assert set(df_lib["type"]) == {"Meg", "Word"}
     assert df_lib.loc[df_lib["type"] == "Word", "text"].iloc[0] == "alice"
+
+
+def test_chen2023large_and_dan2023bids_nemar_bids_layouts(tmp_path: Path):
+    from neuralfetch.studies.chen2023large import Chen2023Large
+    from neuralfetch.studies.dan2023bids import Dan2023Bids
+
+    # Chen2023Large BIDS layout (nm000112)
+    chen = Chen2023Large(path=tmp_path, query="timeline_index < 1")
+    chen_eeg = chen.path / "download" / "sub-000" / "eeg"
+    chen_eeg.mkdir(parents=True)
+    pd.DataFrame(
+        [
+            {
+                "onset": 1.0,
+                "duration": 0.0,
+                "trial_type": "Experiment start",
+                "emotion_label": "n/a",
+                "binary_label": "n/a",
+                "video_index": "n/a",
+            },
+            {
+                "onset": 10.0,
+                "duration": 30.0,
+                "trial_type": "Blue",
+                "emotion_label": "\\",
+                "binary_label": "neutral",
+                "video_index": 13,
+            },
+            {
+                "onset": 50.0,
+                "duration": 30.0,
+                "trial_type": "My Neighbor Totoro",
+                "emotion_label": "Joy",
+                "binary_label": "positive",
+                "video_index": 23,
+            },
+        ]
+    ).to_csv(chen_eeg / "sub-000_task-watchingVideoClips_events.tsv", sep="\t", index=False)
+    raw_chen = mne.io.RawArray(
+        np.zeros((2, 1000)) * 1e-6,
+        mne.create_info(["Fp1", "Fp2"], 100.0, "eeg"),
+        verbose="ERROR",
+    )
+    with patch("mne.io.read_raw_bdf", return_value=raw_chen):
+        df_chen = chen.run()
+    stim = df_chen[df_chen["type"] == "Stimulus"]
+    assert stim["description"].tolist() == ["neutral", "joy"]
+    assert stim["video_index"].tolist() == ["13", "23"]
+    assert stim["subject"].iloc[0] == "Chen2023Large/sub000"
+
+    # Dan2023Bids sub-chbXX task-rest layout (with and without _events.tsv)
+    dan = Dan2023Bids(path=tmp_path)
+    dan_eeg = dan.path / "download" / "BIDS_CHB-MIT" / "sub-chb01" / "eeg"
+    dan_eeg.mkdir(parents=True)
+    (dan_eeg / "sub-chb01_task-rest_run-5_eeg.edf").write_bytes(b"")
+    (dan_eeg / "sub-chb01_task-rest_run-15_eeg.edf").write_bytes(b"")
+    pd.DataFrame(
+        [{"onset": 100.0, "duration": 20.0, "trial_type": "seizure", "value": 1}]
+    ).to_csv(dan_eeg / "sub-chb01_task-rest_run-15_events.tsv", sep="\t", index=False)
+
+    tls = list(dan.iter_timelines())
+    assert tls == [
+        {"subject": "chb01", "run": "5", "task": "rest"},
+        {"subject": "chb01", "run": "15", "task": "rest"},
+    ]
+    ev_no_sz = dan._load_timeline_events(tls[0])
+    assert ev_no_sz["type"].tolist() == ["Eeg"]
+    ev_sz = dan._load_timeline_events(tls[1])
+    assert ev_sz["type"].tolist() == ["Eeg", "Seizure"]
+    assert ev_sz.loc[ev_sz["type"] == "Seizure", "state"].iloc[0] == "seiz"
