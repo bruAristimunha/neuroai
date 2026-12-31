@@ -99,14 +99,20 @@ def build_dummy_batch(
         input_name: batch.data["neuro"][:1].to("cpu"),
     }
     if "subject_ids" in params:
-        dummy_batch["subject_ids"] = batch.data["subject_id"][:1].to("cpu")
+        subject_id = batch.data["subject_id"][:1].to("cpu")
+        if subject_id.ndim == 2 and subject_id.shape[-1] == 1:
+            subject_id = subject_id.squeeze(-1)
+        dummy_batch["subject_ids"] = subject_id
     if "subject_index" in params and "subject_id" in batch.data:
         subject_id = batch.data["subject_id"][:1].to("cpu")
         if subject_id.ndim == 2 and subject_id.shape[-1] == 1:
             subject_id = subject_id.squeeze(-1)
         dummy_batch["subject_index"] = subject_id
     if "session_ids" in params and "session_id" in batch.data:
-        dummy_batch["session_ids"] = batch.data["session_id"][:1].to("cpu")
+        session_id = batch.data["session_id"][:1].to("cpu")
+        if session_id.ndim == 2 and session_id.shape[-1] == 1:
+            session_id = session_id.squeeze(-1)
+        dummy_batch["session_ids"] = session_id
     if "task_ids" in params and "task_ids" in batch.data:
         dummy_batch["task_ids"] = batch.data["task_ids"][:1].to("cpu")
     if "channel_positions" in params and "channel_positions" in batch.data:
@@ -196,7 +202,10 @@ def build_dummy_batch(
                 "cpu"
             )
         if "subject_ids" not in dummy_batch:
-            dummy_batch["subject_ids"] = batch.data["subject_id"][:1].to("cpu")
+            subject_id = batch.data["subject_id"][:1].to("cpu")
+            if subject_id.ndim == 2 and subject_id.shape[-1] == 1:
+                subject_id = subject_id.squeeze(-1)
+            dummy_batch["subject_ids"] = subject_id
 
     # The preprocessor may resize the input (``min_temporal_samples``), so both the
     # lazy-layer init and the wrapper's output-shape probe have to see its output;

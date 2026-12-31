@@ -208,14 +208,20 @@ class BrainModule(pl.LightningModule):
     def _forward_inputs(self, batch: Batch) -> dict[str, tp.Any]:
         inputs: dict[str, tp.Any] = {self._input_name: batch.data["neuro"]}
         if self._requires_subject:
-            inputs["subject_ids"] = batch.data["subject_id"]
+            subject_id = batch.data["subject_id"]
+            if subject_id.ndim == 2 and subject_id.shape[-1] == 1:
+                subject_id = subject_id.squeeze(-1)
+            inputs["subject_ids"] = subject_id
         if self._takes_subject_index and "subject_id" in batch.data:
             subject_id = batch.data["subject_id"]
             if subject_id.ndim == 2 and subject_id.shape[-1] == 1:
                 subject_id = subject_id.squeeze(-1)
             inputs["subject_index"] = subject_id
         if self._takes_sessions and "session_id" in batch.data:
-            inputs["session_ids"] = batch.data["session_id"]
+            session_id = batch.data["session_id"]
+            if session_id.ndim == 2 and session_id.shape[-1] == 1:
+                session_id = session_id.squeeze(-1)
+            inputs["session_ids"] = session_id
         if self._takes_task_ids and "task_ids" in batch.data:
             inputs["task_ids"] = batch.data["task_ids"]
         if self._requires_channel_positions:

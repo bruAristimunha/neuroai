@@ -276,3 +276,40 @@ def test_brain_module_squeezes_subject_index_to_1d():
     )
     out = module.model_forward(batch)
     torch.testing.assert_close(out, torch.tensor([[4.0, 4.0], [6.0, 6.0]]))
+
+
+def test_brain_module_and_dummy_batch_squeeze_subject_and_session_ids():
+    from neuralbench.model_factory import build_dummy_batch
+
+    class _ContextModel(nn.Module):
+        def forward(
+            self,
+            x: torch.Tensor,
+            subject_ids: torch.Tensor,
+            session_ids: torch.Tensor,
+        ) -> torch.Tensor:
+            assert subject_ids.ndim == 1
+            assert session_ids.ndim == 1
+            return x.mean(dim=-1) + (subject_ids + session_ids).unsqueeze(-1).to(x.dtype)
+
+    batch = Batch(
+        segments=_make_segments()[[0, 0]],
+        data={
+            "neuro": torch.ones(2, 2, 4),
+            "target": torch.zeros(2, 2),
+            "subject_id": torch.tensor([[3], [5]], dtype=torch.long),
+            "session_id": torch.tensor([[1], [2]], dtype=torch.long),
+        },
+    )
+    model = _ContextModel()
+    dummy, input_name = build_dummy_batch(model, batch, None)
+    assert dummy["subject_ids"].shape == (1,)
+    assert dummy["session_ids"].shape == (1,)
+    module = BrainModule(
+        model=model,
+        loss=nn.MSELoss(),
+        metrics={},
+        lightning_optimizer_config=None,
+    )
+    out = module.model_forward(batch)
+    torch.testing.assert_close(out, torch.tensor([[5.0, 5.0], [8.0, 8.0]]))
