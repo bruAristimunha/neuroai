@@ -608,3 +608,55 @@ def test_bidseeg_coerces_untyped_misc_channels_to_eeg() -> None:
     )
     unchanged = bids.BidsEeg._coerce_untyped_eeg(typed_raw)
     assert unchanged.get_channel_types() == ["eeg", "misc"]
+
+
+def test_bidsemg_prefers_gesture_columns_and_skips_boundary_rows(tmp_path: Path) -> None:
+    hyser = nemar_studies.Jiang2021Hyser(path=tmp_path)
+    h_ds = hyser.path / "download" / hyser.dataset_name
+    _write_bids_meta(h_ds)
+    h_root = h_ds / "sub-01" / "emg"
+    _write_brainvision(h_root / "sub-01_task-gesture12_emg.vhdr", ["EMG1"], sfreq=100.0)
+    pd.DataFrame(
+        [
+            {
+                "onset": 0.0,
+                "duration": 1.0,
+                "trial_type": "dynamic_trial1_task1",
+                "value": "dynamic_trial1_task1",
+                "gesture_id": 12,
+                "gesture_name": "pinch",
+            },
+            {
+                "onset": 5.0,
+                "duration": 0.0,
+                "trial_type": "boundary",
+                "value": "boundary",
+                "gesture_id": float("nan"),
+                "gesture_name": float("nan"),
+            },
+        ]
+    ).to_csv(h_root / "sub-01_task-gesture12_events.tsv", sep="\t", index=False)
+    ev_h = hyser._load_timeline_events({"subject": "01", "task": "gesture12"})
+    act_h = ev_h[ev_h["type"] == "Action"]
+    assert act_h["code"].tolist() == [12]
+    assert act_h["description"].tolist() == ["pinch"]
+
+    mal = nemar_studies.Malesevic2021Hdsemg(path=tmp_path)
+    m_ds = mal.path / "download" / mal.dataset_name
+    _write_bids_meta(m_ds)
+    m_root = m_ds / "sub-01" / "emg"
+    _write_brainvision(m_root / "sub-01_task-iso_emg.vhdr", ["EMG1"], sfreq=100.0)
+    pd.DataFrame(
+        [
+            {"onset": 1.0, "duration": 2.0, "trial_type": "cue_gesture_07", "gesture_code": 7},
+            {
+                "onset": 1.5,
+                "duration": 2.0,
+                "trial_type": "force_adjusted_gesture_07",
+                "gesture_code": 7,
+            },
+        ]
+    ).to_csv(m_root / "sub-01_task-iso_events.tsv", sep="\t", index=False)
+    ev_m = mal._load_timeline_events({"subject": "01", "task": "iso"})
+    act_m = ev_m[ev_m["type"] == "Action"]
+    assert act_m["code"].tolist() == [7, 7]

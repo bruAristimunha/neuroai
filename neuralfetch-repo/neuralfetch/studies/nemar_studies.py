@@ -190,23 +190,47 @@ class _BidsEmgStudy(bids.BidsEmg, register=False):
         if not stim_mask.any():
             return events
         stim_rows = events.loc[stim_mask].copy()
-        desc_series = stim_rows.get("description")
-        if desc_series is None:
-            for col in ("gesture", "label", "movement", "value"):
-                if col in stim_rows.columns:
-                    desc_series = stim_rows[col]
-                    break
-        if desc_series is None:
-            desc_series = pd.Series("gesture", index=stim_rows.index)
+        if "gesture_id" in stim_rows.columns:
+            stim_rows = stim_rows.loc[stim_rows["gesture_id"].notna()].copy()
+        elif "gesture_code" in stim_rows.columns:
+            stim_rows = stim_rows.loc[stim_rows["gesture_code"].notna()].copy()
+        desc_col = next(
+            (
+                col
+                for col in (
+                    "gesture_name",
+                    "description",
+                    "gesture",
+                    "label",
+                    "movement",
+                    "value",
+                )
+                if col in stim_rows.columns
+            ),
+            None,
+        )
+        desc_series = (
+            stim_rows[desc_col]
+            if desc_col is not None
+            else pd.Series("gesture", index=stim_rows.index)
+        )
         descriptions = desc_series.fillna("").astype(str).str.strip()
+        non_boundary = descriptions.str.lower() != "boundary"
+        stim_rows = stim_rows.loc[non_boundary].copy()
+        descriptions = descriptions.loc[non_boundary]
+        if stim_rows.empty:
+            return events.loc[~stim_mask].copy()
         descriptions = descriptions.where(descriptions != "", "gesture")
         unique_labels = {
             lbl: idx for idx, lbl in enumerate(sorted(descriptions.unique()))
         }
-        code_col = (
-            "code"
-            if "code" in stim_rows.columns
-            else ("value" if "value" in stim_rows.columns else None)
+        code_col = next(
+            (
+                col
+                for col in ("gesture_code", "gesture_id", "code", "value")
+                if col in stim_rows.columns
+            ),
+            None,
         )
         codes = (
             [
