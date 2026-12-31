@@ -480,12 +480,36 @@ class BidsEeg(_BidsMneBase, register=False):
 
     Subclass and provide ``_download()`` for the dataset source. Override
     ``_bids_root()`` for a non-standard layout and ``_load_timeline_events()``
-    for study-specific events. Raw loading applies BIDS channel metadata.
+    for study-specific events. Raw loading applies BIDS channel metadata and
+    coerces untyped ``misc`` channels to ``eeg`` when no neural channels are
+    declared in ``_channels.tsv``.
     """
 
     device: tp.ClassVar[str] = "Eeg"
     BIDS_DATATYPE: tp.ClassVar[str] = "eeg"
     BIDS_SUFFIX: tp.ClassVar[str] = "eeg"
+
+    _NON_EEG_CH_NAMES: tp.ClassVar[frozenset[str]] = frozenset(
+        {"VEOG", "HEOG", "EOG", "ECG", "EKG", "EMG", "RESP", "GSR", "STATUS"}
+    )
+
+    def _load_raw(self, timeline: dict[str, tp.Any]) -> mne.io.BaseRaw:
+        raw = super()._load_raw(timeline)
+        return self._coerce_untyped_eeg(raw)
+
+    @classmethod
+    def _coerce_untyped_eeg(cls, raw: mne.io.BaseRaw) -> mne.io.BaseRaw:
+        types = set(raw.get_channel_types())
+        if types & {"eeg", "ecog", "seeg", "dbs"}:
+            return raw
+        misc_eeg = [
+            ch
+            for ch, t in zip(raw.ch_names, raw.get_channel_types())
+            if t == "misc" and ch.upper() not in cls._NON_EEG_CH_NAMES
+        ]
+        if misc_eeg:
+            raw.set_channel_types(dict.fromkeys(misc_eeg, "eeg"), verbose="ERROR")
+        return raw
 
 
 class BidsEmg(_BidsMneBase, register=False):

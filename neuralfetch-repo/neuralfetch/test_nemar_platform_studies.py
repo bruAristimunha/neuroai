@@ -590,3 +590,21 @@ def test_chen2023large_and_dan2023bids_nemar_bids_layouts(tmp_path: Path):
     ev_sz = dan._load_timeline_events(tls[1])
     assert ev_sz["type"].tolist() == ["Eeg", "Seizure"]
     assert ev_sz.loc[ev_sz["type"] == "Seizure", "state"].iloc[0] == "seiz"
+
+
+def test_bidseeg_coerces_untyped_misc_channels_to_eeg() -> None:
+    raw = mne.io.RawArray(
+        np.zeros((3, 50)) * 1e-6,
+        mne.create_info(["Fp1", "Fz", "VEOG"], 100.0, "misc"),
+        verbose="ERROR",
+    )
+    coerced = bids.BidsEeg._coerce_untyped_eeg(raw)
+    assert coerced.get_channel_types() == ["eeg", "eeg", "misc"]
+
+    typed_raw = mne.io.RawArray(
+        np.zeros((2, 50)) * 1e-6,
+        mne.create_info(["Fp1", "Status"], 100.0, ["eeg", "misc"]),
+        verbose="ERROR",
+    )
+    unchanged = bids.BidsEeg._coerce_untyped_eeg(typed_raw)
+    assert unchanged.get_channel_types() == ["eeg", "misc"]
