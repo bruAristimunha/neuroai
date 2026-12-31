@@ -495,6 +495,13 @@ def build_brain_model(
         leaf = leaf.extractor
     if leaf is not None and hasattr(leaf, "n_classes"):
         n_outputs = leaf.n_classes
+    elif (
+        output_per_time_step
+        and feat.ndim == 2
+        and isinstance(target_extractor, ns.extractors.EventMaskExtractor)
+    ):
+        # dense binary/event mask (B, T): one scalar output per time step
+        n_outputs = 1
     elif feat.ndim == 3 and feat.shape[1] > 1:
         # dense (B, C, T) target: one output per channel (_run_step transposes it)
         n_outputs = feat.shape[1]

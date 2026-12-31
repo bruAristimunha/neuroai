@@ -479,3 +479,45 @@ def test_build_brain_model_populates_ch_locs_and_calls_set_prototypes(
         val_loader=metric_loaders["val"],
     )
     assert any("loc" in ch and len(ch["loc"]) == 12 for ch in recorded["chs_info"])
+
+
+def test_build_brain_model_uses_single_output_for_event_mask_extractor(
+    build_data: Callable[..., Data],
+) -> None:
+    recorded_outputs: list[int | None] = []
+
+    class _MaskModel(nn.Module):
+        def __init__(self, n_outputs: int) -> None:
+            super().__init__()
+            self.proj = nn.LazyConv1d(n_outputs, 1)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.proj(x)
+
+    class _MaskConfig(BaseBrainModelConfig):
+        def build(
+            self,
+            n_spatial_locations: int,
+            n_outputs: int | None = None,
+        ) -> nn.Module:
+            recorded_outputs.append(n_outputs)
+            return _MaskModel(n_outputs or 1)
+
+    loaders = build_data(
+        seed=0,
+        target={
+            "name": "EventMaskExtractor",
+            "event_types": "Word",
+            "event_field": "text",
+            "positive_values": ["word0"],
+            "frequency": 25.0,
+        },
+    ).prepare()
+    build_brain_model(
+        brain_model_config=_MaskConfig(),
+        downstream_model_wrapper=None,
+        pretrained_weights_fname=None,
+        train_loader=loaders["train"],
+        output_per_time_step=True,
+    )
+    assert recorded_outputs == [1]
