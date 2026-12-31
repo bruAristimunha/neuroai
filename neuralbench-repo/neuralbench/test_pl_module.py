@@ -226,7 +226,9 @@ def test_brain_module_passes_neuro_variants_to_models_reading_them():
         )
 
 
-def test_brain_module_bce_with_logits_casts_long_targets_and_clamps():
+def test_brain_module_bce_with_logits_casts_long_targets_and_clamps(monkeypatch):
+    from types import SimpleNamespace
+
     batch = Batch(
         segments=_make_segments()[[0, 0]],
         data={
@@ -242,6 +244,8 @@ def test_brain_module_bce_with_logits_casts_long_targets_and_clamps():
         metrics={},
         lightning_optimizer_config=None,
     )
+    module._trainer = SimpleNamespace(world_size=1)
+    monkeypatch.setattr(module, "log", lambda *args, **kwargs: None)
     loss = module.training_step(batch, 0)
     expected = loss_fn(
         batch.data["neuro"].squeeze(1),
