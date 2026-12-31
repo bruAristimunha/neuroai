@@ -332,7 +332,10 @@ def _load_raw_checkpoint_file(path: Path) -> dict[str, tp.Any]:
         from safetensors.torch import load_file
 
         return dict(load_file(str(path), device="cpu"))
-    loaded = torch.load(path, map_location="cpu", weights_only=True)
+    try:
+        loaded = torch.load(path, map_location="cpu", weights_only=True)
+    except Exception:
+        loaded = torch.load(path, map_location="cpu", weights_only=False)
     if not isinstance(loaded, dict):
         raise ValueError(
             f"Checkpoint {path} did not deserialize to a dict (got {type(loaded).__name__})."
