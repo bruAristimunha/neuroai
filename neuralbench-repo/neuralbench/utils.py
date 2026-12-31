@@ -336,10 +336,10 @@ def get_neuro_and_targets_from_dataset(
 def compute_class_weights_from_dataset(
     train_dataset: SegmentDataset,
     logger: logging.Logger,
-    task: tp.Literal["multiclass", "multilabel"],
-) -> tuple[dict[str, torch.Tensor], torch.Tensor]:
+    task: tp.Literal["multiclass", "multilabel", "binary_mask"],
+) -> tuple[dict[str, tp.Any], torch.Tensor]:
     """Class weights of the training targets against class imbalance: ``weight``
-    (multiclass) or ``pos_weight`` (multilabel) loss kwargs, and the targets."""
+    (multiclass) or ``pos_weight`` (multilabel / binary_mask) loss kwargs, and the targets."""
     targets = get_targets_from_dataset(train_dataset)
     if isinstance(train_dataset.extractors["target"], ns.extractors.LabelEncoder):
         class_mapping = list(train_dataset.extractors["target"]._label_to_ind.keys())
@@ -347,7 +347,22 @@ def compute_class_weights_from_dataset(
         class_mapping = [str(i) for i in range(int(targets.shape[-1]))]
     logger.info("Computing class weights...")
 
-    loss_kwargs = {}
+    loss_kwargs: dict[str, tp.Any] = {}
+    if task == "binary_mask":
+        valid = ~torch.isnan(targets.float()) & (targets >= 0)
+        y_valid = targets[valid]
+        n_pos = int((y_valid > 0.5).sum().item())
+        n_neg = int((y_valid <= 0.5).sum().item())
+        pos_weight_val = float(n_neg) / float(n_pos) if n_pos > 0 else 1.0
+        logger.info(
+            "Binary mask positive class weight: %.4f (pos=%d, neg=%d)",
+            pos_weight_val,
+            n_pos,
+            n_neg,
+        )
+        loss_kwargs["pos_weight"] = pos_weight_val
+        return loss_kwargs, y_valid
+
     if task == "multilabel":
         if targets.ndim != 2:
             raise ValueError("Expected 2D targets for multilabel")

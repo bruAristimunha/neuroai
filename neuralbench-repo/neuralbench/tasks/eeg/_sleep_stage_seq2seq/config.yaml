@@ -26,6 +26,8 @@ data:
     layout_or_montage_name: standard_1020
   neuro:
     mne_cpus: 1
+    scaler: null
+    clamp: null
     scale_factor: 1.0e+6
   # 20 contiguous 30 s epochs -> dense (5, 20) one-hot target at 1/30 Hz
   target:
@@ -51,6 +53,6 @@ trainer_config.mode: max
 loss:
   name: CrossEntropyLoss
   kwargs:
-    label_smoothing: 0.1
+    label_smoothing: 0.0
 metrics: !!python/object/apply:neuralbench.metric_configs.get_classification_metric_configs
   - *brain_model_output_size

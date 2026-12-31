@@ -93,11 +93,15 @@ def test_url_weights_only_false_fallback_and_zip_loading(
 
     def _fake_load_url(url: str, *, map_location: str, weights_only: bool):
         calls.append(weights_only)
-        return torch.load(legacy_ckpt, map_location=map_location, weights_only=weights_only)
+        return torch.load(
+            legacy_ckpt, map_location=map_location, weights_only=weights_only
+        )
 
     monkeypatch.setattr(torch.hub, "load_state_dict_from_url", _fake_load_url)
     model = _Tiny()
-    pc.load_pretrained_with_converter(model, "sleepgpt", repo_or_path="https://example.org/ckpt.pt")
+    pc.load_pretrained_with_converter(
+        model, "sleepgpt", repo_or_path="https://example.org/ckpt.pt"
+    )
     assert calls == [True, False]
     torch.testing.assert_close(model.encoder[0].weight, torch.ones(4, 4) * 7.0)
 
@@ -154,7 +158,9 @@ def test_stub_unpickler_fallback_on_missing_module(
             if weights_only:
                 raise RuntimeError("weights_only unsupported")
             raise ModuleNotFoundError("No module named 'omegaconf'")
-        return real_torch_load(path, map_location=map_location, weights_only=weights_only, **kw)
+        return real_torch_load(
+            path, map_location=map_location, weights_only=weights_only, **kw
+        )
 
     real_torch_load = torch.load
     monkeypatch.setattr(torch, "load", _raise_mod_not_found)
@@ -186,14 +192,20 @@ def test_architecture_converters_remap_expected_keys(tmp_path: Path) -> None:
         },
         m_em,
     )
-    assert set(res_em) == {"layers.0.fn.0.weight", "layers.0.fn.1.weight", "norm_f.weight"}
+    assert set(res_em) == {
+        "layers.0.fn.0.weight",
+        "layers.0.fn.1.weight",
+        "norm_f.weight",
+    }
 
     # 2. CaMBRAIN (mamba_fwd + swiglu w1/w3 concat)
     class _MockCaMBRAIN(nn.Module):
         def __init__(self) -> None:
             super().__init__()
             self.mamba_blocks = nn.ModuleList([nn.Linear(2, 2)])
-            self.swiglu_blocks = nn.ModuleList([nn.ModuleList([nn.Linear(2, 4, bias=False)])])
+            self.swiglu_blocks = nn.ModuleList(
+                [nn.ModuleList([nn.Linear(2, 4, bias=False)])]
+            )
 
     m_cb = _MockCaMBRAIN()
     res_cb = pc.CONVERTERS["cambrain"](
@@ -205,9 +217,7 @@ def test_architecture_converters_remap_expected_keys(tmp_path: Path) -> None:
         m_cb,
     )
     assert set(res_cb) == {"mamba_blocks.0.weight", "swiglu_blocks.0.0.weight"}
-    torch.testing.assert_close(
-        res_cb["swiglu_blocks.0.0.weight"][:2], torch.ones(2, 2)
-    )
+    torch.testing.assert_close(res_cb["swiglu_blocks.0.0.weight"][:2], torch.ones(2, 2))
     torch.testing.assert_close(
         res_cb["swiglu_blocks.0.0.weight"][2:], torch.ones(2, 2) * 2.0
     )
@@ -217,11 +227,11 @@ def test_architecture_converters_remap_expected_keys(tmp_path: Path) -> None:
         def __init__(self) -> None:
             super().__init__()
             self.encoder = nn.ModuleList([nn.ModuleDict({"conv": nn.Conv1d(1, 2, 3)})])
-            self.quantizer = nn.ModuleDict(
-                {"layers": nn.ModuleList([nn.Linear(2, 2)])}
-            )
+            self.quantizer = nn.ModuleDict({"layers": nn.ModuleList([nn.Linear(2, 2)])})
             self.quantizer["layers"][0].register_buffer("codebook", torch.zeros(4, 2))
-            self.final_layer = nn.ModuleList([nn.ModuleDict({"conv": nn.Conv1d(2, 1, 3)})])
+            self.final_layer = nn.ModuleList(
+                [nn.ModuleDict({"conv": nn.Conv1d(2, 1, 3)})]
+            )
 
     m_bc = _MockBioCodec()
     sf_bc = tmp_path / "biocodec.safetensors"
@@ -235,8 +245,12 @@ def test_architecture_converters_remap_expected_keys(tmp_path: Path) -> None:
     )
     pc.load_pretrained_with_converter(m_bc, "biocodec", repo_or_path=sf_bc)
     torch.testing.assert_close(m_bc.encoder[0]["conv"].weight, torch.ones(2, 1, 3))
-    torch.testing.assert_close(m_bc.quantizer["layers"][0].codebook, torch.ones(4, 2) * 4.0)
-    torch.testing.assert_close(m_bc.final_layer[0]["conv"].weight, torch.ones(1, 2, 3) * 5.0)
+    torch.testing.assert_close(
+        m_bc.quantizer["layers"][0].codebook, torch.ones(4, 2) * 4.0
+    )
+    torch.testing.assert_close(
+        m_bc.final_layer[0]["conv"].weight, torch.ones(1, 2, 3) * 5.0
+    )
 
     # 4. DCRNN (transpose weight)
     class _MockDCRNN(nn.Module):
@@ -246,7 +260,9 @@ def test_architecture_converters_remap_expected_keys(tmp_path: Path) -> None:
                 [
                     nn.ModuleDict(
                         {
-                            "gates": nn.ModuleDict({"projection": nn.Linear(4, 2, bias=False)}),
+                            "gates": nn.ModuleDict(
+                                {"projection": nn.Linear(4, 2, bias=False)}
+                            ),
                         }
                     )
                 ]

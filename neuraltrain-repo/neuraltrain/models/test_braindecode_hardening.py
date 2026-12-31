@@ -387,7 +387,9 @@ def test_pretrained_converters_registry_and_loading(mocker, tmp_path: Path) -> N
     torch.testing.assert_close(m_url.encoder[0].weight, w_val)
 
 
-def test_biocodec_downstream_build_and_forward(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_biocodec_downstream_build_and_forward(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
     class _DummyQuantizer(nn.Module):
         def __init__(self, dim: int = 32) -> None:
             super().__init__()
@@ -403,7 +405,16 @@ def test_biocodec_downstream_build_and_forward(monkeypatch: pytest.MonkeyPatch) 
         ) -> None:
             super().__init__()
             self.proj = nn.Conv1d(n_chans, n_chans, kernel_size=1)
+            for p in self.proj.parameters():
+                p.requires_grad_(False)
             self.quantizer = _DummyQuantizer(dim=32)
+
+        @classmethod
+        def from_pretrained(cls, repo_id: str, **kwargs: tp.Any) -> _DummyBioCodec:
+            init_kw = {
+                k: kwargs[k] for k in ("n_chans", "n_times", "sfreq") if k in kwargs
+            }
+            return cls(**init_kw)
 
         def tokenize(self, x: torch.Tensor) -> torch.Tensor:
             b, c, t = x.shape
@@ -412,6 +423,38 @@ def test_biocodec_downstream_build_and_forward(monkeypatch: pytest.MonkeyPatch) 
 
     monkeypatch.setattr(braindecode.models, "BioCodec", _DummyBioCodec, raising=False)
 
+    # 1. freeze_codec=True without pretrained weights must raise ValueError
+    unloaded_cfg = BaseModelConfig.model_validate(
+        {
+            "name": "BioCodecDownstream",
+            "d_model": 32,
+            "n_heads": 4,
+            "n_temporal_layers": 1,
+            "n_channel_layers": 1,
+            "freeze_codec": True,
+        }
+    )
+    ctx = BrainModelBuildContext(
+        n_spatial_locations=4,
+        n_temporal_samples=100,
+        n_outputs=3,
+        frequency=100.0,
+    )
+    with pytest.raises(ValueError, match="requires pretrained weights"):
+        unloaded_cfg.build_from_context(ctx)
+
+    # 2. Raw .pt checkpoint in from_pretrained_name auto-selects "biocodec" converter
+    raw_pt = tmp_path / "biocodec_ckpt.pt"
+    expected_w = torch.full((4, 4, 1), 1.75)
+    torch.save(
+        {
+            "state_dict": {
+                "proj.weight": expected_w,
+                "proj.bias": torch.zeros(4),
+            }
+        },
+        raw_pt,
+    )
     cfg = BaseModelConfig.model_validate(
         {
             "name": "BioCodecDownstream",
@@ -419,19 +462,15 @@ def test_biocodec_downstream_build_and_forward(monkeypatch: pytest.MonkeyPatch) 
             "n_heads": 4,
             "n_temporal_layers": 1,
             "n_channel_layers": 1,
+            "from_pretrained_name": str(raw_pt),
         }
     )
     assert isinstance(cfg, BioCodecDownstream)
     checked = check_build_params_are_context_backed("neuraltrain")
     assert "BioCodecDownstream" in checked
 
-    ctx = BrainModelBuildContext(
-        n_spatial_locations=4,
-        n_temporal_samples=100,
-        n_outputs=3,
-        frequency=100.0,
-    )
     model = cfg.build_from_context(ctx)
+    torch.testing.assert_close(model.codec.proj.weight, expected_w)
     model.train()
     assert not model.codec.training
     assert all(not p.requires_grad for p in model.codec.parameters())
@@ -454,3 +493,181 @@ def test_biocodec_downstream_build_and_forward(monkeypatch: pytest.MonkeyPatch) 
         )
     )
     assert headless(x).shape == (2, 32)
+
+    # 3. Braindecode-native from_pretrained repo/dir and freeze_codec=False unfreeze
+    native_cfg = BioCodecDownstream(
+        d_model=32,
+        n_heads=4,
+        n_temporal_layers=1,
+        n_channel_layers=1,
+        from_pretrained_name="braindecode/biocodec-pretrained",
+    )
+    native_built = native_cfg.build_from_context(ctx)
+    assert native_built(x).shape == (2, 3)
+
+    unfrozen_cfg = BioCodecDownstream(
+        d_model=32,
+        n_heads=4,
+        n_temporal_layers=1,
+        n_channel_layers=1,
+        freeze_codec=False,
+    )
+    unfrozen_built = unfrozen_cfg.build_from_context(ctx)
+    assert all(p.requires_grad for p in unfrozen_built.codec.parameters())
+
+
+def test_p0_zero_key_pretrained_rejections_logging_and_spd_local_ckpt(
+    mocker, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """P0.2 & P0.3: 0-key load rejection, key-count logging, local spd_learn ckpt,
+    feature_key='tokens', and bypassed final_layer freezing."""
+
+    class _TokenBDModel(EEGModuleMixin, nn.Module):
+        def __init__(
+            self,
+            n_chans: int | None = 4,
+            n_times: int | None = 32,
+            n_outputs: int | None = 2,
+            chs_info: list[dict[str, tp.Any]] | None = None,
+            input_window_seconds: float | None = None,
+            sfreq: float | None = None,
+        ) -> None:
+            super().__init__(
+                n_chans=n_chans,
+                n_times=n_times,
+                n_outputs=n_outputs,
+                chs_info=chs_info,
+                input_window_seconds=input_window_seconds,
+                sfreq=sfreq,
+            )
+            self.encoder = nn.Conv1d(self.n_chans, 8, kernel_size=1)
+            self.final_layer = nn.Linear(8, n_outputs or 1)
+
+        def forward(
+            self, x: torch.Tensor, return_features: bool = False
+        ) -> torch.Tensor | dict[str, torch.Tensor]:
+            tokens = self.encoder(x).transpose(1, 2)  # (B, 32, 8)
+            pooled = tokens.mean(dim=1)  # (B, 8)
+            if return_features:
+                return {"features": pooled, "tokens": tokens}
+            return self.final_layer(pooled)
+
+    class _TokenBDCfg(BaseBrainDecodeModel):
+        _MODEL_CLASS: tp.ClassVar[tp.Any] = _TokenBDModel
+
+    # 1. Converter matching 0 keys raises RuntimeError instead of silently continuing
+    bad_ckpt = tmp_path / "incompatible.pt"
+    torch.save({"state_dict": {"unrelated.layer.weight": torch.ones(9, 9)}}, bad_ckpt)
+    with pytest.raises(RuntimeError, match="matched 0/"):
+        load_pretrained_with_converter(_TokenBDModel(), "brainpro", repo_or_path=bad_ckpt)
+
+    # 2. Valid converter logs Loaded matched/total keys
+    good_ckpt = tmp_path / "good.pt"
+    torch.save(
+        {
+            "state_dict": {
+                "encoder.weight": torch.ones(8, 4, 1),
+                "encoder.bias": torch.zeros(8),
+            }
+        },
+        good_ckpt,
+    )
+    caplog.set_level("INFO", logger=pretrained_converters.LOGGER.name)
+    load_pretrained_with_converter(_TokenBDModel(), "hear", repo_or_path=good_ckpt)
+    assert "Loaded 2/4 keys (missing=2, unexpected=0)" in caplog.text
+
+    # 3. Native EEGModuleMixin.from_pretrained logs matched keys and rejects 0-key loads
+    native_dir = tmp_path / "native_bd"
+    native_dir.mkdir()
+    m_save = _TokenBDModel(n_chans=4, n_times=32, n_outputs=2)
+    m_save.save_pretrained(str(native_dir))
+    caplog.clear()
+    caplog.set_level("INFO", logger="neuraltrain.models.base")
+    loaded_native = _TokenBDCfg(
+        from_pretrained_name=str(native_dir / "model.safetensors")
+    ).build(n_spatial_locations=4, n_temporal_samples=32, n_outputs=2)
+    assert isinstance(loaded_native, _TokenBDModel)
+    assert "Loaded 4/4 keys" in caplog.text
+
+    empty_dir = tmp_path / "empty_bd"
+    empty_dir.mkdir()
+    (empty_dir / "config.json").write_text(
+        (native_dir / "config.json").read_text(encoding="utf8"), encoding="utf8"
+    )
+    save_file({"wrong_key": torch.ones(1)}, str(empty_dir / "model.safetensors"))
+    with pytest.raises(RuntimeError, match="loaded 0/"):
+        _TokenBDCfg(from_pretrained_name=str(empty_dir)).build(
+            n_spatial_locations=4, n_temporal_samples=32, n_outputs=2
+        )
+
+    # 4. feature_key='tokens' returns 3D tokens & freezes bypassed final_layer
+    wrapped_tok = _TokenBDCfg(feature_key="tokens").build(
+        n_spatial_locations=4, n_temporal_samples=32, n_outputs=None
+    )
+    assert isinstance(wrapped_tok, _BraindecodeFeaturesWrapper)
+    assert wrapped_tok(torch.randn(2, 4, 32)).shape == (2, 32, 8)
+    assert all(not p.requires_grad for p in wrapped_tok.model.final_layer.parameters())
+    assert all(p.requires_grad for p in wrapped_tok.model.encoder.parameters())
+
+    # 5. BaseSpdLearnModel loads local file without calling hf_hub_download + chs_info fallback
+    seen_spd: dict[str, tp.Any] = {}
+
+    class _LocalMendr(nn.Module):
+        def __init__(self, n_chans: int = 2, n_outputs: int = 2) -> None:
+            super().__init__()
+            self.enc = nn.Linear(n_chans, 4)
+            self.classifier = nn.Linear(4, n_outputs)
+
+        def load_pretrained_encoder(
+            self, path: str
+        ) -> tuple[list[str], list[str], list[str]]:
+            seen_spd["path"] = path
+            if "empty" in path:
+                return ([], ["bad"], [])
+            return (["enc.weight", "enc.bias"], [], ["enc"])
+
+        def forward(
+            self, x: torch.Tensor, coords: torch.Tensor | None = None
+        ) -> torch.Tensor:
+            seen_spd["coords"] = coords
+            return self.classifier(self.enc(x.mean(-1)))
+
+    class _LocalMendrCfg(spd_learn.BaseSpdLearnModel):
+        _MODEL_CLASS: tp.ClassVar[tp.Any] = _LocalMendr
+
+    local_mendr_ckpt = tmp_path / "local_mendr.pth"
+    local_mendr_ckpt.write_bytes(b"ckpt")
+    hf_spy = mocker.patch(
+        "huggingface_hub.hf_hub_download",
+        side_effect=AssertionError("hf_hub_download must not run for local file"),
+    )
+    chs_info_metric = [
+        {"ch_name": "C3", "loc": [-0.06, 0.0, 0.06] + [0.0] * 9},
+        {"ch_name": "C4", "loc": [0.06, 0.0, 0.06] + [0.0] * 9},
+    ]
+    built_spd = _LocalMendrCfg(
+        from_pretrained_name=str(local_mendr_ckpt),
+        from_pretrained_converter="mendr",
+        require_metric_coords=True,
+    ).build(
+        n_spatial_locations=2,
+        n_temporal_samples=16,
+        n_outputs=2,
+        chs_info=chs_info_metric,
+    )
+    hf_spy.assert_not_called()
+    assert seen_spd["path"] == str(local_mendr_ckpt)
+
+    # Min-max [0, 1] batch positions are replaced by metric chs_info fallback without raising
+    minmax_pos = torch.tensor([[[0.0, 0.1, 0.2], [1.0, 0.9, 0.8]]])
+    built_spd(torch.randn(1, 2, 16), channel_positions=minmax_pos)
+    torch.testing.assert_close(
+        seen_spd["coords"], torch.tensor([[[-0.06, 0.0, 0.06], [0.06, 0.0, 0.06]]])
+    )
+
+    empty_mendr_ckpt = tmp_path / "empty_mendr.pth"
+    empty_mendr_ckpt.write_bytes(b"empty")
+    with pytest.raises(RuntimeError, match="loaded 0/"):
+        _LocalMendrCfg(from_pretrained_name=str(empty_mendr_ckpt)).build(
+            n_spatial_locations=2, n_temporal_samples=16, n_outputs=2
+        )

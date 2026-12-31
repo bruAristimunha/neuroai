@@ -69,9 +69,10 @@ from .utils import TrainerConfig, compute_class_weights_from_dataset
 LOGGER = logging.getLogger(__name__)
 
 # losses whose class imbalance compute_class_weights corrects, and how
-_CLASS_WEIGHT_TASKS: dict[str, tp.Literal["multiclass", "multilabel"]] = {
+_CLASS_WEIGHT_TASKS: dict[str, tp.Literal["multiclass", "multilabel", "binary_mask"]] = {
     "CrossEntropyLoss": "multiclass",
     "BCEWithLogitsLoss": "multilabel",
+    "MaskedBCEWithLogitsLoss": "binary_mask",
 }
 
 
@@ -153,7 +154,9 @@ class Experiment(BaseExperiment):
     lightning_optimizer_config: LightningOptimizer
     # NB-1 / NB-3 / NB-6 / NB-10 task-independent training & alignment controls
     output_layout: tp.Literal["auto", "channel_major", "time_major"] = "auto"
-    target_alignment: tp.Literal["right_tail", "center_crop", "none"] = "right_tail"
+    target_alignment: tp.Literal["right_tail", "center_crop", "center", "none"] = (
+        "right_tail"
+    )
     ignore_first_n_steps: int = 0
     ignore_target_value: float | None = None
     label_smoothing: float | None = None
@@ -303,11 +306,17 @@ class Experiment(BaseExperiment):
         # on by default (defaults/config.yaml): ignored for the other losses
         class_weight_task = _CLASS_WEIGHT_TASKS.get(type(self.loss).__name__)
         if self.compute_class_weights and class_weight_task is not None:
-            loss_kwargs, _ = compute_class_weights_from_dataset(
-                train_loader.dataset,  # type: ignore[arg-type]
-                task=class_weight_task,
-                logger=LOGGER,
-            )
+            if (
+                class_weight_task == "binary_mask"
+                and getattr(self.loss, "pos_weight", None) is not None
+            ):
+                pass
+            else:
+                loss_kwargs, _ = compute_class_weights_from_dataset(
+                    train_loader.dataset,  # type: ignore[arg-type]
+                    task=class_weight_task,
+                    logger=LOGGER,
+                )
 
         loss_cfg = _with_label_smoothing(self.loss, self.label_smoothing, loss_kwargs)
         pos_cfg = getattr(self.data, "channel_positions", None)

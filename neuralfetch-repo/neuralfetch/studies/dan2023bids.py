@@ -138,7 +138,9 @@ class Dan2023Bids(study.Study):
     def iter_timelines(self):
         if self._is_chb_rest_layout():
             root = self.path / "download" / "BIDS_CHB-MIT"
-            for sub_dir in sorted(p for p in root.iterdir() if p.is_dir() and p.name.startswith("sub-")):
+            for sub_dir in sorted(
+                p for p in root.iterdir() if p.is_dir() and p.name.startswith("sub-")
+            ):
                 eeg_dir = sub_dir / "eeg"
                 if not eeg_dir.is_dir():
                     continue
@@ -148,7 +150,9 @@ class Dan2023Bids(study.Study):
                     key=lambda p: int(p.stem.split("_run-")[1].split("_")[0]),
                 )
                 for edf in edfs:
-                    parts = dict(part.split("-", 1) for part in edf.stem.split("_") if "-" in part)
+                    parts = dict(
+                        part.split("-", 1) for part in edf.stem.split("_") if "-" in part
+                    )
                     yield dict(
                         subject=subj,
                         run=parts["run"],
@@ -185,8 +189,14 @@ class Dan2023Bids(study.Study):
             events = pd.read_csv(ev_path, sep="\t")
             events.rename(columns={"onset": "start"}, inplace=True)
             col = "eventType" if "eventType" in events.columns else "trial_type"
-            events["state"] = events[col].astype(str).map(
-                lambda x: "seiz" if x.startswith("sz") or x.lower() == "seizure" else x
+            events["state"] = (
+                events[col]
+                .astype(str)
+                .map(
+                    lambda x: (
+                        "seiz" if x.startswith("sz") or x.lower() == "seizure" else x
+                    )
+                )
             )
             events["type"] = "Seizure"
             events = events[["type", "start", "duration", "state"]]
@@ -216,7 +226,9 @@ class Dan2023Bids(study.Study):
                 / f"sub-{tl['subject']}_task-{tl['task']}_run-{tl['run']}_eeg.edf"
             )
         else:
-            edf_path = self._get_bids_path(timeline).update(suffix="eeg", extension=".edf").fpath
+            edf_path = (
+                self._get_bids_path(timeline).update(suffix="eeg", extension=".edf").fpath
+            )
         raw = mne.io.read_raw_edf(edf_path, verbose=False)
         # EEG uses a double banana bipolar montage
         mne.rename_channels(

@@ -17,6 +17,7 @@ from __future__ import annotations
 import dataclasses
 import functools
 import io
+import logging
 import pickle
 import re
 import types
@@ -26,6 +27,8 @@ from pathlib import Path
 
 import torch
 from torch import nn
+
+LOGGER = logging.getLogger(__name__)
 
 ConverterFn = tp.Callable[[dict[str, tp.Any], nn.Module], dict[str, torch.Tensor]]
 
@@ -65,7 +68,13 @@ CHECKPOINT_REGISTRY: dict[str, PretrainedCheckpointSpec] = {
         license="MIT",
         state_dict_keys=("student", "model", "state_dict"),
         strip_prefixes=("module.", "student.", "teacher.", "model."),
-        drop_prefixes=("head.", "classifier.", "final_layer.", "lm_head.", "projection_head."),
+        drop_prefixes=(
+            "head.",
+            "classifier.",
+            "final_layer.",
+            "lm_head.",
+            "projection_head.",
+        ),
         notes="braindecode#2159 HEAR encoder checkpoint from GitHub OrangeP0P/HEAR",
     ),
     "singlem": PretrainedCheckpointSpec(
@@ -224,7 +233,14 @@ CHECKPOINT_REGISTRY: dict[str, PretrainedCheckpointSpec] = {
             "model",
         ),
         strip_prefixes=("module.", "ema_encoder.", "target_encoder.", "model."),
-        drop_prefixes=("arm_predictor.", "jepa_predictor.", "predictor.", "head.", "classifier.", "final_layer."),
+        drop_prefixes=(
+            "arm_predictor.",
+            "jepa_predictor.",
+            "predictor.",
+            "head.",
+            "classifier.",
+            "final_layer.",
+        ),
         notes="braindecode#2115 CaMBRAIN ema_jepa_swiglu_full checkpoint (Anyon99/CaMBRAIN)",
     ),
     # Available non-commercial / unmirrored / external-license checkpoints
@@ -464,7 +480,7 @@ def _convert_hear(
             continue
         key = _strip_prefixes(raw_key, spec.strip_prefixes)
         if key.startswith("norm."):
-            remapped[f"fc_norm.{key[len('norm.'):]}"] = tensor
+            remapped[f"fc_norm.{key[len('norm.') :]}"] = tensor
         remapped[key] = tensor
     return _match_candidates(remapped, model, drop_prefixes=spec.drop_prefixes)
 
@@ -542,7 +558,9 @@ def _convert_neurolm(
     for raw_key, tensor in sd.items():
         if raw_key.startswith(("_orig_mod.domain_classifier.", "_orig_mod.wte.")):
             continue
-        key = _strip_prefixes(raw_key, ("module.", "_orig_mod.", "VQ.", "encoder.", "model."))
+        key = _strip_prefixes(
+            raw_key, ("module.", "_orig_mod.", "VQ.", "encoder.", "model.")
+        )
         if key.startswith("patch_embed.conv"):
             m = re.match(r"^patch_embed\.conv(\d+)\.(.+)$", key)
             if m:
@@ -585,12 +603,17 @@ def _convert_dcrnn(
     matched = _convert_by_spec(raw_ckpt, model, spec)
     model_sd = model.state_dict()
     for raw_key, tensor in sd.items():
-        m = re.match(r"^encoder\.encoding_cells\.(\d+)\.(dconv_gate|dconv_candidate)\.(weight|biases)$", raw_key)
+        m = re.match(
+            r"^encoder\.encoding_cells\.(\d+)\.(dconv_gate|dconv_candidate)\.(weight|biases)$",
+            raw_key,
+        )
         if not m:
             continue
         idx, kind, param = m.groups()
         if param == "biases":
-            cand = f"cells.{idx}.{'gate_bias' if kind == 'dconv_gate' else 'candidate_bias'}"
+            cand = (
+                f"cells.{idx}.{'gate_bias' if kind == 'dconv_gate' else 'candidate_bias'}"
+            )
             if cand in model_sd and tuple(model_sd[cand].shape) == tuple(tensor.shape):
                 matched[cand] = tensor
         else:
@@ -598,7 +621,9 @@ def _convert_dcrnn(
             if cand in model_sd:
                 if tuple(model_sd[cand].shape) == tuple(tensor.shape):
                     matched[cand] = tensor
-                elif tensor.ndim == 2 and tuple(model_sd[cand].shape) == tuple(tensor.t().shape):
+                elif tensor.ndim == 2 and tuple(model_sd[cand].shape) == tuple(
+                    tensor.t().shape
+                ):
                     matched[cand] = tensor.t().contiguous()
     return matched
 
@@ -664,7 +689,9 @@ def _convert_ndt3(
         elif key == "task_pipelines.spike_infill.readin.weight":
             key = "count_embedding.weight"
         elif key.startswith("task_pipelines.kinematic_linear.inp."):
-            key = "behavior_embedding." + key[len("task_pipelines.kinematic_linear.inp.") :]
+            key = (
+                "behavior_embedding." + key[len("task_pipelines.kinematic_linear.inp.") :]
+            )
         else:
             m = re.match(r"^backbone\.layers\.(\d+)\.(mixer|mlp)\.(.+)$", key)
             if m:
@@ -727,7 +754,12 @@ def _convert_mtm(
             and model_sd[key].ndim == 2
             and tensor.shape[1] == model_sd[key].shape[1]
             and tensor.shape[0] > model_sd[key].shape[0]
-            and key in {"space_embedding.0.weight", "time_embedding.0.weight", "session_embedding.weight"}
+            and key
+            in {
+                "space_embedding.0.weight",
+                "time_embedding.0.weight",
+                "session_embedding.weight",
+            }
         ):
             tensor = tensor[: model_sd[key].shape[0]]
         remapped[key] = tensor
@@ -755,12 +787,16 @@ def _convert_eegresnet_attention(
                 layer_idx, block_idx, sub = int(m.group(1)), int(m.group(2)), m.group(3)
                 bb_idx = 2 + (layer_idx - 1) * 2 + block_idx
                 if sub.startswith(("conv1.", "bn1.", "conv2.", "bn2.")):
-                    sub = {
-                        "conv1": "main.0",
-                        "bn1": "main.1",
-                        "conv2": "main.3",
-                        "bn2": "main.4",
-                    }[sub.split(".", 1)[0]] + "." + sub.split(".", 1)[1]
+                    sub = (
+                        {
+                            "conv1": "main.0",
+                            "bn1": "main.1",
+                            "conv2": "main.3",
+                            "bn2": "main.4",
+                        }[sub.split(".", 1)[0]]
+                        + "."
+                        + sub.split(".", 1)[1]
+                    )
                 elif sub.startswith("downsample.0."):
                     sub = "shortcut.0." + sub[len("downsample.0.") :]
                 elif sub.startswith("downsample.1."):
@@ -796,7 +832,9 @@ def _convert_lead(
     ]
     if "enc_embedding.sr_embedding.weight" in model_sd and all(k in sd for k in sr_keys):
         stacked = torch.stack([sd[k] for k in sr_keys], dim=0)
-        if tuple(stacked.shape) == tuple(model_sd["enc_embedding.sr_embedding.weight"].shape):
+        if tuple(stacked.shape) == tuple(
+            model_sd["enc_embedding.sr_embedding.weight"].shape
+        ):
             matched["enc_embedding.sr_embedding.weight"] = stacked
     return matched
 
@@ -811,7 +849,9 @@ def _convert_lumamba(
     for raw_key, tensor in sd.items():
         key = _strip_prefixes(raw_key, spec.strip_prefixes)
         if key.startswith("channel_location_embedder.0."):
-            key = "channel_location_embedder." + key[len("channel_location_embedder.0.") :]
+            key = (
+                "channel_location_embedder." + key[len("channel_location_embedder.0.") :]
+            )
         remapped[key] = tensor
     return _match_candidates(remapped, model, drop_prefixes=spec.drop_prefixes)
 
@@ -848,43 +888,67 @@ def _convert_neurogpt(
                     which, wb = m_qkv.groups()
                     qkv_parts.setdefault((idx, wb), {})[which] = tensor
                 elif sub.startswith("0.fn.0."):
-                    remapped[f"encoder_blocks.{idx}.norm1.{sub[len('0.fn.0.'):]}"] = tensor
+                    remapped[f"encoder_blocks.{idx}.norm1.{sub[len('0.fn.0.') :]}"] = (
+                        tensor
+                    )
                 elif sub.startswith("0.fn.1.projection."):
-                    remapped[f"encoder_blocks.{idx}.attn.proj.{sub[len('0.fn.1.projection.'):]}"] = tensor
+                    remapped[
+                        f"encoder_blocks.{idx}.attn.proj.{sub[len('0.fn.1.projection.') :]}"
+                    ] = tensor
                 elif sub.startswith("1.fn.0."):
-                    remapped[f"encoder_blocks.{idx}.norm2.{sub[len('1.fn.0.'):]}"] = tensor
+                    remapped[f"encoder_blocks.{idx}.norm2.{sub[len('1.fn.0.') :]}"] = (
+                        tensor
+                    )
                 elif sub.startswith("1.fn.1.0."):
-                    remapped[f"encoder_blocks.{idx}.mlp.fc1.{sub[len('1.fn.1.0.'):]}"] = tensor
+                    remapped[
+                        f"encoder_blocks.{idx}.mlp.fc1.{sub[len('1.fn.1.0.') :]}"
+                    ] = tensor
                 elif sub.startswith("1.fn.1.3."):
-                    remapped[f"encoder_blocks.{idx}.mlp.fc2.{sub[len('1.fn.1.3.'):]}"] = tensor
+                    remapped[
+                        f"encoder_blocks.{idx}.mlp.fc2.{sub[len('1.fn.1.3.') :]}"
+                    ] = tensor
                 continue
             m_dec = re.match(r"^decoder\.transformer\.h\.(\d+)\.(.+)$", key)
             if m_dec:
                 idx, sub = m_dec.groups()
                 if sub.startswith("ln_1."):
-                    remapped[f"decoder_blocks.{idx}.0.fn.0.{sub[len('ln_1.'):]}"] = tensor
+                    remapped[f"decoder_blocks.{idx}.0.fn.0.{sub[len('ln_1.') :]}"] = (
+                        tensor
+                    )
                 elif sub == "attn.c_attn.weight" and tensor.ndim == 2:
                     q, k, v = tensor.t().chunk(3, dim=0)
-                    remapped[f"decoder_blocks.{idx}.0.fn.1.queries.weight"] = q.contiguous()
+                    remapped[f"decoder_blocks.{idx}.0.fn.1.queries.weight"] = (
+                        q.contiguous()
+                    )
                     remapped[f"decoder_blocks.{idx}.0.fn.1.keys.weight"] = k.contiguous()
-                    remapped[f"decoder_blocks.{idx}.0.fn.1.values.weight"] = v.contiguous()
+                    remapped[f"decoder_blocks.{idx}.0.fn.1.values.weight"] = (
+                        v.contiguous()
+                    )
                 elif sub == "attn.c_attn.bias":
                     q, k, v = tensor.chunk(3, dim=0)
                     remapped[f"decoder_blocks.{idx}.0.fn.1.queries.bias"] = q.contiguous()
                     remapped[f"decoder_blocks.{idx}.0.fn.1.keys.bias"] = k.contiguous()
                     remapped[f"decoder_blocks.{idx}.0.fn.1.values.bias"] = v.contiguous()
                 elif sub == "attn.c_proj.weight" and tensor.ndim == 2:
-                    remapped[f"decoder_blocks.{idx}.0.fn.1.projection.weight"] = tensor.t().contiguous()
+                    remapped[f"decoder_blocks.{idx}.0.fn.1.projection.weight"] = (
+                        tensor.t().contiguous()
+                    )
                 elif sub == "attn.c_proj.bias":
                     remapped[f"decoder_blocks.{idx}.0.fn.1.projection.bias"] = tensor
                 elif sub.startswith("ln_2."):
-                    remapped[f"decoder_blocks.{idx}.1.fn.0.{sub[len('ln_2.'):]}"] = tensor
+                    remapped[f"decoder_blocks.{idx}.1.fn.0.{sub[len('ln_2.') :]}"] = (
+                        tensor
+                    )
                 elif sub == "mlp.c_fc.weight" and tensor.ndim == 2:
-                    remapped[f"decoder_blocks.{idx}.1.fn.1.0.weight"] = tensor.t().contiguous()
+                    remapped[f"decoder_blocks.{idx}.1.fn.1.0.weight"] = (
+                        tensor.t().contiguous()
+                    )
                 elif sub == "mlp.c_fc.bias":
                     remapped[f"decoder_blocks.{idx}.1.fn.1.0.bias"] = tensor
                 elif sub == "mlp.c_proj.weight" and tensor.ndim == 2:
-                    remapped[f"decoder_blocks.{idx}.1.fn.1.3.weight"] = tensor.t().contiguous()
+                    remapped[f"decoder_blocks.{idx}.1.fn.1.3.weight"] = (
+                        tensor.t().contiguous()
+                    )
                 elif sub == "mlp.c_proj.bias":
                     remapped[f"decoder_blocks.{idx}.1.fn.1.3.bias"] = tensor
     for (idx, wb), parts in qkv_parts.items():
@@ -989,7 +1053,9 @@ def _convert_biocodec(
             key = key.replace(".conv.conv.", ".conv.")
         elif key.startswith("decoder.model."):
             key = "final_layer." + key[len("decoder.model.") :]
-            key = key.replace(".conv.conv.", ".conv.").replace(".convtr.convtr.", ".convtr.")
+            key = key.replace(".conv.conv.", ".conv.").replace(
+                ".convtr.convtr.", ".convtr."
+            )
         elif key.startswith("quantizer.vq.layers."):
             rest = key[len("quantizer.vq.layers.") :]
             m_q = re.match(r"^(\d+)\._codebook\.embed$", rest)
@@ -1135,16 +1201,29 @@ def load_pretrained_with_converter(
         target = str(repo_or_path)
 
     local_path = Path(target)
+    resolved_filename = (
+        filename or (spec.default_filename if spec else None) or "pytorch_model.bin"
+    )
     if local_path.is_file():
         raw_ckpt = _load_raw_checkpoint_file(local_path)
+    elif local_path.is_dir():
+        candidates = [
+            local_path / resolved_filename,
+            local_path / Path(resolved_filename).name,
+            local_path / "model.safetensors",
+            local_path / "pytorch_model.bin",
+        ]
+        found = next((c for c in candidates if c.is_file()), None)
+        if found is None:
+            raise FileNotFoundError(
+                f"No checkpoint file found in local directory {local_path}."
+            )
+        raw_ckpt = _load_raw_checkpoint_file(found)
     elif target.startswith(("http://", "https://")):
         raw_ckpt = _load_url_checkpoint(target)
     else:
         from huggingface_hub import hf_hub_download
 
-        resolved_filename = (
-            filename or (spec.default_filename if spec else None) or "pytorch_model.bin"
-        )
         downloaded = hf_hub_download(
             repo_id=target,
             filename=resolved_filename,
@@ -1152,5 +1231,25 @@ def load_pretrained_with_converter(
         )
         raw_ckpt = _load_raw_checkpoint_file(Path(downloaded))
 
+    total = len(model.state_dict())
     converted = CONVERTERS[converter_name](raw_ckpt, model)
-    return model.load_state_dict(converted, strict=strict)
+    if len(converted) == 0:
+        raise RuntimeError(
+            f"Pretrained converter {converter_name!r} matched 0/{total} keys on "
+            f"{type(model).__name__} from {target!r}."
+        )
+    incompatible = model.load_state_dict(converted, strict=strict)
+    missing = list(getattr(incompatible, "missing_keys", ()))
+    unexpected = list(getattr(incompatible, "unexpected_keys", ()))
+    matched = len(converted) - len(unexpected)
+    LOGGER.info(
+        "Loaded %d/%d keys (missing=%d, unexpected=%d) for %s via converter=%r from %s",
+        matched,
+        total,
+        len(missing),
+        len(unexpected),
+        type(model).__name__,
+        converter_name,
+        target,
+    )
+    return incompatible

@@ -566,8 +566,16 @@ def test_cross_repo_jiang2021hyser_bidsemg_chmask_csp_and_psg_dense_ctc(
             return torch.zeros(x.shape[0], x.shape[1], 4, dtype=torch.long)
 
     monkeypatch.setattr(bdm, "BioCodec", _FakeBioCodec, raising=False)
+    bc_ckpt = tmp_path / "biocodec_dummy.pt"
+    torch.save({"state_dict": {"p": torch.ones(1)}}, bc_ckpt)
     with HuggingFaceMixin.no_snapshot_download():
-        bc_cfg = BioCodecDownstream.model_validate({"d_model": 16, "n_heads": 2})
+        bc_cfg = BioCodecDownstream.model_validate(
+            {
+                "d_model": 16,
+                "n_heads": 2,
+                "pretrained_checkpoint": str(bc_ckpt),
+            }
+        )
         bc_model = bc_cfg.build(
             n_spatial_locations=2, n_temporal_samples=100, n_outputs=3, frequency=100.0
         )

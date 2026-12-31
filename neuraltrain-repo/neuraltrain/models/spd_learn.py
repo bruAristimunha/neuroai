@@ -8,8 +8,10 @@
 
 import inspect
 import logging
+import math
 import typing as tp
 import warnings
+from pathlib import Path
 
 import pydantic
 import torch
@@ -37,6 +39,7 @@ class _SpdLearnForward(nn.Module):
         pass_coords: bool = False,
         unsqueeze_freq: bool = False,
         require_metric_coords: bool = False,
+        fallback_metric_coords: torch.Tensor | None = None,
     ) -> None:
         super().__init__()
         self.model = model
@@ -44,6 +47,10 @@ class _SpdLearnForward(nn.Module):
         self.pass_coords = pass_coords
         self.unsqueeze_freq = unsqueeze_freq
         self.require_metric_coords = require_metric_coords
+        self._fallback_metric_coords: torch.Tensor | None
+        self.register_buffer(
+            "_fallback_metric_coords", fallback_metric_coords, persistent=False
+        )
         self._warned_unit_coords = False
         self._warned_invalid_shape = False
 
@@ -79,18 +86,41 @@ class _SpdLearnForward(nn.Module):
                     pos_max = float(channel_positions.max())
                     span = pos_max - pos_min
                     if pos_min >= 0.0 and pos_max <= 1.0 and span > 0.5:
-                        msg = (
-                            "channel_positions appear min-max normalized to [0, 1]; "
-                            "MENDR / spd_learn expects 3D head-frame metric coordinates "
-                            "(channel_positions.normalize=None)."
-                        )
-                        if self.require_metric_coords:
-                            raise ValueError(msg)
-                        if not self._warned_unit_coords:
-                            self._warned_unit_coords = True
-                            LOGGER.warning(msg)
-                            warnings.warn(msg, UserWarning, stacklevel=2)
-                    coords = channel_positions
+                        if (
+                            self._fallback_metric_coords is not None
+                            and self._fallback_metric_coords.shape[0] == x.shape[1]
+                        ):
+                            coords = (
+                                self._fallback_metric_coords.unsqueeze(0)
+                                .expand(x.shape[0], -1, -1)
+                                .to(device=x.device, dtype=channel_positions.dtype)
+                            )
+                        else:
+                            msg = (
+                                "channel_positions appear min-max normalized to [0, 1]; "
+                                "MENDR / spd_learn expects 3D head-frame metric coordinates "
+                                "(channel_positions.normalize=None)."
+                            )
+                            if self.require_metric_coords:
+                                raise ValueError(msg)
+                            if not self._warned_unit_coords:
+                                self._warned_unit_coords = True
+                                LOGGER.warning(msg)
+                                warnings.warn(msg, UserWarning, stacklevel=2)
+                            coords = channel_positions
+                    else:
+                        coords = channel_positions
+        if (
+            coords is None
+            and channel_positions is None
+            and self._fallback_metric_coords is not None
+            and self._fallback_metric_coords.shape[0] == x.shape[1]
+        ):
+            coords = (
+                self._fallback_metric_coords.unsqueeze(0)
+                .expand(x.shape[0], -1, -1)
+                .to(device=x.device, dtype=x.dtype)
+            )
         return fn(x, coords=coords)  # type: ignore[operator]
 
 
@@ -104,6 +134,7 @@ class BaseSpdLearnModel(BaseBrainModelConfig):
     from_pretrained_name: str | None = None
     from_pretrained_revision: str | None = None
     pretrained_filename: str | None = None
+    from_pretrained_converter: str | None = None
     require_metric_coords: bool = False
 
     def model_post_init(self, __context__: tp.Any) -> None:
@@ -128,16 +159,20 @@ class BaseSpdLearnModel(BaseBrainModelConfig):
         n_spatial_locations: int,
         n_temporal_samples: int,
         n_outputs: int | None = None,
+        chs_info: list[dict[str, tp.Any]] | None = None,
         frequency: float | None = None,
     ) -> nn.Module:
-        if self.from_pretrained_name is None:
+        if self.from_pretrained_name is None and self.from_pretrained_converter is None:
             if self.from_pretrained_revision is not None:
                 raise ValueError(
                     "from_pretrained_revision requires from_pretrained_name."
                 )
             if self.pretrained_filename is not None:
                 raise ValueError("pretrained_filename requires from_pretrained_name.")
-        elif self.pretrained_checkpoint is not None:
+        if (
+            self.from_pretrained_name is not None
+            and self.pretrained_checkpoint is not None
+        ):
             raise ValueError(
                 "Specify at most one of pretrained_checkpoint and from_pretrained_name."
             )
@@ -157,23 +192,98 @@ class BaseSpdLearnModel(BaseBrainModelConfig):
         }
         model = self._MODEL_CLASS(**(self.kwargs | build_kwargs))
 
-        checkpoint_path = self.pretrained_checkpoint
-        if self.from_pretrained_name is not None:
-            from huggingface_hub import hf_hub_download
+        source = self.pretrained_checkpoint or self.from_pretrained_name
+        loader = getattr(model, "load_pretrained_encoder", None)
+        if self.from_pretrained_converter is not None and (
+            not callable(loader) or self.from_pretrained_converter != "mendr"
+        ):
+            from .pretrained_converters import load_pretrained_with_converter
 
-            checkpoint_path = hf_hub_download(
-                repo_id=self.from_pretrained_name,
-                filename=self.pretrained_filename or "pretrained.pth",
+            load_pretrained_with_converter(
+                model,
+                self.from_pretrained_converter,
+                repo_or_path=source,
+                filename=self.pretrained_filename,
                 revision=self.from_pretrained_revision,
             )
+        else:
+            checkpoint_path = self.pretrained_checkpoint
+            target_name = self.from_pretrained_name
+            if (
+                checkpoint_path is None
+                and target_name is None
+                and self.from_pretrained_converter == "mendr"
+            ):
+                from .pretrained_converters import CHECKPOINT_REGISTRY
 
-        if checkpoint_path is not None:
-            loader = getattr(model, "load_pretrained_encoder", None)
-            if not callable(loader):
-                raise ValueError(
-                    f"{type(model).__name__} does not define load_pretrained_encoder()."
-                )
-            loader(checkpoint_path)
+                target_name = CHECKPOINT_REGISTRY["mendr"].repo_or_url
+            if checkpoint_path is None and target_name is not None:
+                local_p = Path(target_name)
+                default_fn = self.pretrained_filename or "pretrained.pth"
+                if local_p.is_file():
+                    checkpoint_path = str(local_p)
+                elif local_p.is_dir() and (local_p / default_fn).is_file():
+                    checkpoint_path = str(local_p / default_fn)
+                else:
+                    from huggingface_hub import hf_hub_download
+
+                    checkpoint_path = hf_hub_download(
+                        repo_id=target_name,
+                        filename=default_fn,
+                        revision=self.from_pretrained_revision,
+                    )
+
+            if checkpoint_path is not None:
+                if callable(loader):
+                    res = loader(checkpoint_path)
+                    if isinstance(res, tuple) and len(res) >= 2:
+                        loaded_keys, skipped_keys = res[0], res[1]
+                        total_keys = len(model.state_dict())
+                        if len(loaded_keys) == 0:
+                            raise RuntimeError(
+                                f"load_pretrained_encoder({checkpoint_path!r}) loaded "
+                                f"0/{total_keys} keys on {type(model).__name__}."
+                            )
+                        missing_cnt = max(0, total_keys - len(loaded_keys))
+                        LOGGER.info(
+                            "Loaded %d/%d keys (missing=%d, unexpected=%d) for %s from %s",
+                            len(loaded_keys),
+                            total_keys,
+                            missing_cnt,
+                            len(skipped_keys),
+                            type(model).__name__,
+                            checkpoint_path,
+                        )
+                elif self.from_pretrained_converter is not None:
+                    from .pretrained_converters import load_pretrained_with_converter
+
+                    load_pretrained_with_converter(
+                        model,
+                        self.from_pretrained_converter,
+                        repo_or_path=checkpoint_path,
+                    )
+                else:
+                    raise ValueError(
+                        f"{type(model).__name__} does not define load_pretrained_encoder()."
+                    )
+
+        fallback_coords: torch.Tensor | None = None
+        if chs_info is not None and len(chs_info) == n_spatial_locations:
+            rows: list[list[float]] = []
+            for entry in chs_info:
+                loc = entry.get("loc")
+                if (
+                    isinstance(loc, (list, tuple))
+                    and len(loc) >= 3
+                    and all(math.isfinite(float(v)) for v in loc[:3])
+                    and any(float(v) != 0.0 for v in loc[:3])
+                ):
+                    rows.append([float(loc[0]), float(loc[1]), float(loc[2])])
+                else:
+                    rows = []
+                    break
+            if len(rows) == n_spatial_locations:
+                fallback_coords = torch.tensor(rows, dtype=torch.float32)
 
         pass_coords = "coords" in inspect.signature(model.forward).parameters
         use_features = False
@@ -194,6 +304,7 @@ class BaseSpdLearnModel(BaseBrainModelConfig):
                 pass_coords=pass_coords,
                 unsqueeze_freq=unsqueeze_freq,
                 require_metric_coords=self.require_metric_coords,
+                fallback_metric_coords=fallback_coords,
             )
         return model
 

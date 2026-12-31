@@ -371,11 +371,17 @@ def test_biocodec_yaml_builds_downstream_with_mocked_codec(
             return torch.zeros(x.shape[0], x.shape[1], 5, dtype=torch.long)
 
     monkeypatch.setattr(bdm, "BioCodec", _FakeBioCodec, raising=False)
+    monkeypatch.setattr(
+        biocodec_downstream,
+        "load_pretrained_with_converter",
+        lambda *args, **kwargs: None,
+    )
     model_cfg = registry.load_model_config("biocodec")
     raw_cfg = dict(model_cfg["brain_model_config"])
     raw_cfg.pop("=replace=", None)
     parsed = pydantic.TypeAdapter(BaseModelConfig).validate_python(raw_cfg)
     assert isinstance(parsed, biocodec_downstream.BioCodecDownstream)
+    assert parsed.from_pretrained_converter == "biocodec"
     built = parsed.build(
         n_spatial_locations=4, n_temporal_samples=250, n_outputs=3, frequency=250.0
     )

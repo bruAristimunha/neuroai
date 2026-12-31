@@ -19,6 +19,7 @@ data:
     clamp: 15.0
   channel_positions:
     n_spatial_dims: 3
+    normalize: null
     include_ref_eeg: false
 brain_model_config:
   =replace=: true

@@ -6,13 +6,12 @@
 
 data:
   neuro:
-    frequency: 200.0
+    frequency: 128.0
     filter:
       - 0.5
-      - 75.0
+      - 55.0
     notch_filter:
       - 50.0
-      - 60.0
     baseline: null
     scaler: StandardScaler
     clamp: 15.0

@@ -18,7 +18,6 @@ from neuralset.events import study
 
 from .tuh_eeg import _fix_ch_name
 
-
 _EMOTION_CATEGORIES = CategoricalDtype(
     categories=[
         "anger",
@@ -209,7 +208,11 @@ class Chen2023Large(study.Study):
                     "start": clips["onset"].astype(float).values,
                     "duration": clips["duration"].astype(float).values,
                     "video_title": clips["trial_type"].astype(str).str.strip().values,
-                    "valence": clips["binary_label"].astype(str).str.strip().str.lower().values,
+                    "valence": clips["binary_label"]
+                    .astype(str)
+                    .str.strip()
+                    .str.lower()
+                    .values,
                     "description": desc.values,
                     "code": desc.cat.codes.values,
                 }

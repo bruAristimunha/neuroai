@@ -24,4 +24,5 @@ brain_model_config:
   n_temporal_layers: 2
   n_channel_layers: 1
   freeze_codec: true
+  from_pretrained_converter: biocodec
 downstream_model_wrapper: null

@@ -10,9 +10,11 @@ import dataclasses
 import functools
 import importlib
 import inspect
+import logging
 import math
 import typing as tp
 import warnings
+from pathlib import Path
 
 import pydantic
 import torch
@@ -20,6 +22,8 @@ from exca import helpers
 from torch import nn
 
 from .utils import inject_from_context
+
+LOGGER = logging.getLogger(__name__)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -287,6 +291,11 @@ class _BraindecodeFeaturesWrapper(nn.Module):
             p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
         )
         self._accepted_kwargs = frozenset(params.keys())
+        if self.extract_features and self.forward_method == "forward":
+            final_layer = getattr(self.model, "final_layer", None)
+            if isinstance(final_layer, nn.Module):
+                for param in final_layer.parameters():
+                    param.requires_grad_(False)
 
     def __getattr__(self, name: str) -> tp.Any:
         try:
@@ -429,11 +438,86 @@ class BaseBrainDecodeModel(BaseBrainModelConfig):
             )
             return tp.cast(nn.Module, model)
         if self.from_pretrained_name is not None:
+            repo_or_dir = self.from_pretrained_name
+            p = Path(repo_or_dir)
+            if p.is_file() and (p.parent / "config.json").is_file():
+                repo_or_dir = str(p.parent)
+                kwargs.setdefault("filename", p.name)
             if self.from_pretrained_revision is not None:
                 kwargs["revision"] = self.from_pretrained_revision
             if self.pretrained_filename is not None and "filename" not in kwargs:
                 kwargs["filename"] = self.pretrained_filename
-            return self._MODEL_CLASS.from_pretrained(self.from_pretrained_name, **kwargs)
+
+            load_stats: list[tuple[int, int, list[str], list[str]]] = []
+            orig_load_sd = nn.Module.load_state_dict
+
+            def _tracked_load_sd(
+                mod: nn.Module,
+                state_dict: tp.Mapping[str, tp.Any],
+                *lsd_args: tp.Any,
+                **lsd_kwargs: tp.Any,
+            ) -> tp.Any:
+                own = mod.state_dict()
+                res = orig_load_sd(mod, state_dict, *lsd_args, **lsd_kwargs)
+                if isinstance(mod, self._MODEL_CLASS):
+                    missing_k = list(getattr(res, "missing_keys", ()))
+                    unexpected_k = list(getattr(res, "unexpected_keys", ()))
+                    matched_k = sum(
+                        1
+                        for k, v in state_dict.items()
+                        if k in own
+                        and k not in missing_k
+                        and k not in unexpected_k
+                        and (
+                            not isinstance(v, torch.Tensor)
+                            or tuple(v.shape) == tuple(own[k].shape)
+                        )
+                    )
+                    load_stats.append((matched_k, len(own), missing_k, unexpected_k))
+                return res
+
+            nn.Module.load_state_dict = _tracked_load_sd  # type: ignore[method-assign]
+            try:
+                model = self._MODEL_CLASS.from_pretrained(repo_or_dir, **kwargs)
+            finally:
+                nn.Module.load_state_dict = orig_load_sd  # type: ignore[method-assign]
+
+            if isinstance(model, nn.Module):
+                provenance = model.__dict__.get("_pretrained_provenance")
+                if load_stats or provenance is not None:
+                    total = len(model.state_dict())
+                    if provenance is not None and "loaded" in provenance:
+                        loaded_keys = set(provenance.get("loaded") or ())
+                        matched = len(loaded_keys)
+                    elif load_stats:
+                        matched = sum(s[0] for s in load_stats)
+                    else:
+                        matched = 0
+                    missing = (
+                        load_stats[-1][2]
+                        if load_stats
+                        else [
+                            k
+                            for k in model.state_dict()
+                            if k not in set((provenance or {}).get("loaded") or ())
+                        ]
+                    )
+                    unexpected = load_stats[-1][3] if load_stats else []
+                    LOGGER.info(
+                        "Loaded %d/%d keys (missing=%d, unexpected=%d) for %s from %s",
+                        matched,
+                        total,
+                        len(missing),
+                        len(unexpected),
+                        type(model).__name__,
+                        self.from_pretrained_name,
+                    )
+                    if matched == 0:
+                        raise RuntimeError(
+                            f"from_pretrained({self.from_pretrained_name!r}) loaded "
+                            f"0/{total} keys on {type(model).__name__}."
+                        )
+            return model
         if self.from_pretrained_revision is not None:
             raise ValueError("from_pretrained_revision requires from_pretrained_name.")
         if self.pretrained_filename is not None:

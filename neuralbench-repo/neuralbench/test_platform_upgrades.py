@@ -782,3 +782,229 @@ def test_nb3_channel_subset_subsets_neuro_ch_mask_regression(
     assert batch.data["channel_positions"].shape[1] == 2
     assert "neuro.ch_mask" in batch.data
     assert batch.data["neuro.ch_mask"].shape[1] == batch.data["neuro"].shape[1]
+
+
+# ---------------------------------------------------------------------------
+# Phase 2 P0 Guards: Frozen-unloaded rejection, 1-token AttentivePool rejection,
+# DCRNN private _feature_mean calibration, 3D chs_info["loc"] preservation under
+# min_max, SUMO 1-logit ReLU bypass, REDv2Time center crop, MaskedBCE pos_weight,
+# and sleep/SSVEP task defaults
+# ---------------------------------------------------------------------------
+
+
+def test_p0_guards_frozen_backbone_1token_attention_dcrnn_locs_and_arousal(
+    build_data: Callable[..., Data],
+) -> None:
+    import logging
+
+    from neuralbench import experiment_config
+    from neuralbench.modules import AttentivePool
+    from neuralbench.utils import compute_class_weights_from_dataset
+    from neuraltrain.models.base import BaseBrainModelConfig
+
+    # 1. AttentivePool & DownstreamWrapper(probe_config="attention") reject <=1 token
+    pool = AttentivePool(emb_dim=16, num_heads=4)
+    with pytest.raises(ValueError, match="requires >1 token"):
+        pool(torch.randn(2, 16))
+    with pytest.raises(ValueError, match="requires >1 token"):
+        pool(torch.randn(2, 1, 16))
+
+    class _FlattenedLeadLike(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.proj = nn.Linear(4, 32)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.proj(x.mean(dim=-1))  # 2D (B, 32) -> 1 token!
+
+    with pytest.raises(ValueError, match="requires >1 token"):
+        DownstreamWrapper(aggregation=None, probe_config="attention").build(
+            _FlattenedLeadLike(), {"x": torch.randn(2, 4, 20)}, n_outputs=3
+        )
+
+    # 2. _apply_freeze(layers_to_freeze=[]) preserves already-frozen params
+    class _PartiallyFrozen(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.enc = nn.Linear(4, 8)
+            self.head_dead = nn.Linear(8, 2)
+            for p in self.head_dead.parameters():
+                p.requires_grad_(False)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.enc(x.mean(dim=-1))
+
+    pf_wrapped = DownstreamWrapper(
+        layers_to_freeze=[], aggregation="flatten", probe_config="linear"
+    ).build(_PartiallyFrozen(), {"x": torch.randn(2, 4, 16)}, n_outputs=2)
+    assert all(
+        not p.requires_grad for p in pf_wrapped.wrapped_model.head_dead.parameters()
+    )
+
+    # 3. Pre-flight guard rejects >50% frozen random backbone without pretrained weights
+    loaders_3d = build_data(
+        seed=0,
+        channel_positions={"n_spatial_dims": 3, "include_ref_eeg": False},
+    ).prepare()
+
+    class _MostlyFrozenRandom(nn.Module):
+        def __init__(self, n_chans: int) -> None:
+            super().__init__()
+            self.frozen_enc = nn.Linear(n_chans, 64)
+            for p in self.frozen_enc.parameters():
+                p.requires_grad_(False)
+            self.head = nn.Linear(64, 3)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.head(self.frozen_enc(x.mean(dim=-1)))
+
+    class _FrozenRandomCfg(BaseBrainModelConfig):
+        from_pretrained_name: str | None = None
+
+        def build(self, n_spatial_locations: int) -> nn.Module:
+            return _MostlyFrozenRandom(n_spatial_locations)
+
+    with pytest.raises(ValueError, match="Refusing to train a >50% frozen"):
+        build_brain_model(
+            brain_model_config=_FrozenRandomCfg(),
+            downstream_model_wrapper=None,
+            pretrained_weights_fname=None,
+            train_loader=loaders_3d["train"],
+        )
+    # Setting from_pretrained_name permits intentionally frozen pretrained encoders
+    build_brain_model(
+        brain_model_config=_FrozenRandomCfg(from_pretrained_name="org/pretrained"),
+        downstream_model_wrapper=None,
+        pretrained_weights_fname=None,
+        train_loader=loaders_3d["train"],
+    )
+
+    # 4. 3D chs_info["loc"] preserved under default min_max normalization + DCRNN _feature_mean calibration
+    captured_chs: list[list[dict[str, tp.Any]] | None] = []
+
+    class _DcrnnLike(nn.Module):
+        frame_size = 8
+        log_eps = 1e-8
+
+        def __init__(self, n_chans: int, n_outputs: int) -> None:
+            super().__init__()
+            self.register_buffer("_feature_mean", torch.zeros(n_chans, 1, 1))
+            self.register_buffer("_feature_std", torch.ones(n_chans, 1, 1))
+            self.fc = nn.Linear(self.frame_size // 2, n_outputs)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            frames = x.unfold(-1, self.frame_size, self.frame_size).float()
+            amp = torch.fft.rfft(frames, dim=-1)[..., : self.frame_size // 2].abs()
+            feats = torch.where(amp == 0, self.log_eps, amp).log().to(x)
+            feats = (feats - self._feature_mean) / self._feature_std
+            return self.fc(feats.mean(dim=(1, 2)))
+
+    class _DcrnnLikeCfg(BaseBrainModelConfig):
+        def build(
+            self,
+            n_spatial_locations: int,
+            n_outputs: int | None = None,
+            chs_info: list[dict[str, tp.Any]] | None = None,
+        ) -> nn.Module:
+            captured_chs.append(chs_info)
+            return _DcrnnLike(n_spatial_locations, n_outputs or 2)
+
+    assert (
+        loaders_3d["train"].dataset.extractors["channel_positions"].normalize == "min_max"
+    )  # type: ignore[attr-defined]
+    dcrnn_built, _, _, _ = build_brain_model(
+        brain_model_config=_DcrnnLikeCfg(),
+        downstream_model_wrapper=None,
+        pretrained_weights_fname=None,
+        train_loader=loaders_3d["train"],
+    )
+    assert captured_chs and captured_chs[0] is not None
+    assert any("loc" in ch and len(ch["loc"]) == 12 for ch in captured_chs[0])
+    # batch.data["channel_positions"] remains [0, 1] min_max normalized
+    b0 = next(iter(loaders_3d["train"]))
+    assert float(b0.data["channel_positions"].min()) >= -0.11
+    assert float(b0.data["channel_positions"].max()) <= 1.0 + 1e-5
+    # DCRNN private _feature_mean / _feature_std buffers were calibrated away from (0, 1)
+    dcrnn_raw = tp.cast(_DcrnnLike, _unwrap_model(dcrnn_built))
+    assert not torch.allclose(
+        tp.cast(torch.Tensor, dcrnn_raw._feature_mean),
+        torch.zeros_like(tp.cast(torch.Tensor, dcrnn_raw._feature_mean)),
+    )
+    assert not torch.allclose(
+        tp.cast(torch.Tensor, dcrnn_raw._feature_std),
+        torch.ones_like(tp.cast(torch.Tensor, dcrnn_raw._feature_std)),
+    )
+
+    # 5. SUMO 1-logit terminal ReLU stripped for MaskedBCEWithLogitsLoss & REDv2Time center crop
+    class _Sumo1Logit(nn.Module):
+        def __init__(self, n_chans: int, n_outputs: int) -> None:
+            super().__init__()
+            self.final_layer = nn.Sequential(
+                nn.Conv1d(n_chans, n_outputs, kernel_size=1),
+                nn.ReLU(),
+            )
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.final_layer(x)
+
+    class _Sumo1Cfg(BaseBrainModelConfig):
+        def build(
+            self, n_spatial_locations: int, n_outputs: int | None = None
+        ) -> nn.Module:
+            return _Sumo1Logit(n_spatial_locations, n_outputs or 1)
+
+    mask_loaders = build_data(
+        seed=0,
+        target={
+            "name": "EventMaskExtractor",
+            "event_types": "Word",
+            "event_field": "text",
+            "positive_values": ["word0"],
+            "frequency": 25.0,
+        },
+    ).prepare()
+    sumo_built, _, _, _ = build_brain_model(
+        brain_model_config=_Sumo1Cfg(),
+        downstream_model_wrapper=None,
+        pretrained_weights_fname=None,
+        train_loader=mask_loaders["train"],
+        loss=BaseLoss.model_validate({"name": "MaskedBCEWithLogitsLoss"}),
+        output_per_time_step=True,
+    )
+    assert isinstance(tp.cast(_Sumo1Logit, sumo_built).final_layer[-1], nn.Identity)
+
+    cw_kwargs, _ = compute_class_weights_from_dataset(
+        mask_loaders["train"].dataset,  # type: ignore[arg-type]
+        logger=logging.getLogger(__name__),
+        task="binary_mask",
+    )
+    assert "pos_weight" in cw_kwargs and cw_kwargs["pos_weight"] > 0.0
+    built_mbce = BaseLoss.model_validate({"name": "MaskedBCEWithLogitsLoss"}).build(
+        **cw_kwargs
+    )
+    assert isinstance(built_mbce, nt_losses.MaskedBCEWithLogitsLoss)
+    assert built_mbce.pos_weight == pytest.approx(cw_kwargs["pos_weight"])
+
+    class _RedV2Like(nn.Module):
+        conv_crop = 1
+        lstm_crop = 1
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return x[:, :, 2:-2]  # crops 2 frames from BOTH ends (length 8 -> 4)
+
+    red_mod = _dummy_module(_RedV2Like(), nt_losses.MaskedBCEWithLogitsLoss())
+    assert red_mod._target_alignment == "center_crop"
+    aligned = red_mod._align_target_time(
+        torch.tensor([[0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0]]), target_len=4, time_dim=1
+    )
+    torch.testing.assert_close(aligned, torch.tensor([[1.0, 1.0, 1.0, 1.0]]))
+
+    # 6. Sleep seq2seq (no double-scaling) & SSVEP (250 Hz, 6-90 Hz) task defaults
+    sleep_seq_cfg = experiment_config.merge_task_config("eeg", "_sleep_stage_seq2seq")
+    assert sleep_seq_cfg["data"]["neuro"]["scale_factor"] == pytest.approx(1e6)
+    assert sleep_seq_cfg["data"]["neuro"]["scaler"] is None
+    assert sleep_seq_cfg["data"]["neuro"]["clamp"] is None
+
+    ssvep_cfg = experiment_config.merge_task_config("eeg", "ssvep")
+    assert ssvep_cfg["data"]["neuro"]["frequency"] == pytest.approx(250.0)
+    assert list(ssvep_cfg["data"]["neuro"]["filter"]) == [6.0, 90.0]

@@ -499,6 +499,8 @@ class BidsEeg(_BidsMneBase, register=False):
 
     @classmethod
     def _coerce_untyped_eeg(cls, raw: mne.io.BaseRaw) -> mne.io.BaseRaw:
+        if not isinstance(raw, mne.io.BaseRaw):
+            return raw
         types = set(raw.get_channel_types())
         if types & {"eeg", "ecog", "seeg", "dbs"}:
             return raw

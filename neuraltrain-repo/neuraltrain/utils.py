@@ -80,12 +80,19 @@ def convert_to_pydantic(
     if exclude_from_build is None:
         exclude_from_build = []
 
-    def build_method(instance: BaseModel):
+    def build_method(instance: BaseModel, **kwargs: tp.Any):
         params = {
             field: getattr(instance, field)
             for field in type(instance).model_fields
             if (field != "name" and field not in exclude_from_build)
         }
+        for key, value in kwargs.items():
+            if key in params and params[key] is not None:
+                raise ValueError(
+                    f"Build kwargs overlap with config field {key!r} on "
+                    f"{type(instance).__name__}."
+                )
+            params[key] = value
         return instance._cls(**params)  # type: ignore
 
     # Bind the build method to Builder instances using MethodType

@@ -557,7 +557,9 @@ def test_chen2023large_and_dan2023bids_nemar_bids_layouts(tmp_path: Path):
                 "video_index": 23,
             },
         ]
-    ).to_csv(chen_eeg / "sub-000_task-watchingVideoClips_events.tsv", sep="\t", index=False)
+    ).to_csv(
+        chen_eeg / "sub-000_task-watchingVideoClips_events.tsv", sep="\t", index=False
+    )
     raw_chen = mne.io.RawArray(
         np.zeros((2, 1000)) * 1e-6,
         mne.create_info(["Fp1", "Fp2"], 100.0, "eeg"),
@@ -648,7 +650,12 @@ def test_bidsemg_prefers_gesture_columns_and_skips_boundary_rows(tmp_path: Path)
     _write_brainvision(m_root / "sub-01_task-iso_emg.vhdr", ["EMG1"], sfreq=100.0)
     pd.DataFrame(
         [
-            {"onset": 1.0, "duration": 2.0, "trial_type": "cue_gesture_07", "gesture_code": 7},
+            {
+                "onset": 1.0,
+                "duration": 2.0,
+                "trial_type": "cue_gesture_07",
+                "gesture_code": 7,
+            },
             {
                 "onset": 1.5,
                 "duration": 2.0,

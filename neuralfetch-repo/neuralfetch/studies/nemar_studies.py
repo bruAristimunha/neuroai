@@ -666,11 +666,16 @@ def _make_bids_study(
     }
     for key in extra:
         annotations[key] = tp.ClassVar[tp.Any]
+    doc = description or f"{name} ({dataset_name})."
+    if events and (events & {"Word", "Sentence", "Text"}):
+        lang_map = {"en": "English", "nl": "Dutch", "zh": "Mandarin Chinese"}
+        lang_label = lang_map.get(str(extra.get("LANGUAGE", "en")), "English")
+        doc = f"{doc}\n\nStimulus language: {lang_label}"
     ns: dict[str, tp.Any] = {
         "__module__": __name__,
         "__qualname__": name,
         "__annotations__": annotations,
-        "__doc__": description or f"{name} ({dataset_name}).",
+        "__doc__": doc,
         "dataset_name": dataset_name,
         "aliases": (*aliases, dataset_name) if dataset_name not in aliases else aliases,
         "url": url,

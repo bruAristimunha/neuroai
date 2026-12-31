@@ -11,6 +11,7 @@
 import functools
 import inspect
 import logging
+import math
 import typing as tp
 import weakref
 
@@ -302,6 +303,12 @@ class AttentivePool(nn.Module):
         self.attn = nn.MultiheadAttention(emb_dim, num_heads=num_heads, batch_first=True)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if x.ndim <= 2 or math.prod(x.shape[1:-1]) <= 1:
+            raise ValueError(
+                f"AttentivePool requires >1 token (3D+ representation), got shape "
+                f"{tuple(x.shape)} (n_tokens <= 1), which degenerates to a 1-token "
+                "softmax([s]) == 1.0 no-op. Set feature_key='tokens' or probe_config='linear'."
+            )
         x = _flatten_tokens(x)  # (B, n_tokens, emb)
         query = self.query.expand(x.shape[0], -1, -1)
         padding = ~_real_tokens(x)
@@ -962,7 +969,10 @@ class DownstreamWrapperModel(nn.Module):
     ) -> None:
         """Freeze the parameters of the top-level submodules the patterns name."""
         trainable_before = [p for p in self.wrapped_model.parameters() if p.requires_grad]
+        trainable_before_ids = {id(p) for p in trainable_before}
         for name, param in self.wrapped_model.named_parameters():
+            if id(param) not in trainable_before_ids:
+                continue
             top = name.split(".")[0]
             if layers_to_freeze is not None:
                 param.requires_grad = top not in layers_to_freeze
@@ -1048,6 +1058,18 @@ class DownstreamWrapperModel(nn.Module):
         elif probe_config == "linear":
             self.probe = nn.Linear(n_inputs, n_outputs)
         elif probe_config == "attention":
+            n_tokens = (
+                math.prod(brain_model_output_size[:-1])
+                if len(brain_model_output_size) >= 2
+                else 1
+            )
+            if len(brain_model_output_size) < 2 or n_tokens <= 1:
+                raise ValueError(
+                    "probe_config='attention' requires >1 token (at least 2-D "
+                    f"per-sample representation with n_tokens > 1), got per-sample "
+                    f"shape {tuple(brain_model_output_size)} (n_tokens={n_tokens}). "
+                    "Set feature_key='tokens' or use probe_config='linear'."
+                )
             emb_dim = brain_model_output_size[-1]
             self.probe = nn.Sequential(
                 AttentivePool(emb_dim=emb_dim),

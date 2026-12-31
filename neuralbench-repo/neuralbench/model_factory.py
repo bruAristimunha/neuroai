@@ -19,6 +19,7 @@ from torch.utils.data import DataLoader
 from torchinfo import summary
 
 import neuralset as ns
+from neuralset.events.utils import extract_events
 from neuraltrain.losses import BaseLoss
 from neuraltrain.losses.base import BaseTorchLoss
 from neuraltrain.models.base import (
@@ -356,18 +357,27 @@ def _fit_mean_std_buffers(
                     )
                 else:
                     non_one = [d for d in target_shape if d != 1]
-                    if len(non_one) == 1:
-                        keep = next(
-                            (
-                                i
-                                for i in range(1, feats.ndim)
-                                if feats.shape[i] == non_one[0]
-                            ),
-                            None,
-                        )
-                        if keep is not None:
+                    if non_one:
+                        kept_axes: list[int] = []
+                        start_ax = 1
+                        for dim_val in non_one:
+                            match_ax = next(
+                                (
+                                    i
+                                    for i in range(start_ax, feats.ndim)
+                                    if feats.shape[i] == dim_val
+                                ),
+                                None,
+                            )
+                            if match_ax is None:
+                                kept_axes = []
+                                break
+                            kept_axes.append(match_ax)
+                            start_ax = match_ax + 1
+                        if len(kept_axes) == len(non_one):
+                            kept_set = set(kept_axes)
                             reduce_dims = tuple(
-                                i for i in range(feats.ndim) if i != keep
+                                i for i in range(feats.ndim) if i not in kept_set
                             )
                     if reduce_dims is None:
                         reduce_dims = (0,)
@@ -420,12 +430,32 @@ def _calibrate_spectral_buffers(
             (
                 "spectral_mean",
                 "spectral_std",
-                ("compute_spectrogram", "extract_spectral_features", "spectrogram"),
+                (
+                    "compute_spectrogram",
+                    "extract_spectral_features",
+                    "spectrogram",
+                    "_spectra",
+                ),
             ),
             (
                 "feature_mean",
                 "feature_std",
-                ("extract_features", "compute_features"),
+                (
+                    "extract_features",
+                    "compute_features",
+                    "_extract_features",
+                    "_compute_features",
+                ),
+            ),
+            (
+                "_feature_mean",
+                "_feature_std",
+                (
+                    "extract_features",
+                    "compute_features",
+                    "_extract_features",
+                    "_compute_features",
+                ),
             ),
         ):
             mean_buf = getattr(raw_model, mean_name, None)
@@ -439,6 +469,29 @@ def _calibrate_spectral_buffers(
                     ),
                     None,
                 )
+                if (
+                    feat_fn is None
+                    and mean_name in ("feature_mean", "_feature_mean")
+                    and isinstance(getattr(raw_model, "frame_size", None), int)
+                    and isinstance(getattr(raw_model, "log_eps", None), (int, float))
+                ):
+                    frame_size = int(getattr(raw_model, "frame_size"))
+                    log_eps = float(getattr(raw_model, "log_eps"))
+
+                    def _dcrnn_log_fft_features(
+                        x: torch.Tensor,
+                        _fs: int = frame_size,
+                        _eps: float = log_eps,
+                    ) -> torch.Tensor:
+                        frames = x.unfold(-1, _fs, _fs).float()
+                        amp = torch.fft.rfft(frames, dim=-1)[..., : _fs // 2].abs()
+                        return torch.where(
+                            amp == 0,
+                            torch.tensor(_eps, dtype=amp.dtype, device=amp.device),
+                            amp,
+                        ).log()
+
+                    feat_fn = _dcrnn_log_fft_features
                 if feat_fn is not None:
                     _fit_mean_std_buffers(feat_fn, mean_buf, std_buf, train_loader)
                     LOGGER.info(
@@ -449,6 +502,142 @@ def _calibrate_spectral_buffers(
                     )
     finally:
         raw_model.train(was_training)
+
+
+_PRETRAINED_CONFIG_ATTRS: tuple[str, ...] = (
+    "from_pretrained_name",
+    "pretrained_checkpoint",
+    "from_pretrained_converter",
+    "checkpoint",
+    "checkpoint_path",
+    "weights_path",
+    "pickle_path",
+    "model_id",
+    "repo_id",
+)
+
+
+def _has_pretrained_weights(
+    brain_model_config: BaseModelConfig,
+    pretrained_weights_fname: str | None,
+) -> bool:
+    if pretrained_weights_fname:
+        return True
+    if bool(getattr(brain_model_config, "pretrained", False)):
+        return True
+    for attr in _PRETRAINED_CONFIG_ATTRS:
+        val = getattr(brain_model_config, attr, None)
+        if val is not None and val != "":
+            return True
+    inner_kwargs = getattr(brain_model_config, "kwargs", None)
+    if isinstance(inner_kwargs, dict):
+        if bool(inner_kwargs.get("pretrained", False)):
+            return True
+        for attr in _PRETRAINED_CONFIG_ATTRS:
+            if inner_kwargs.get(attr):
+                return True
+    return False
+
+
+def _extract_metric_3d_ch_locs(
+    *,
+    pos_extractor: tp.Any,
+    neuro_extractor: tp.Any,
+    dataset: tp.Any,
+    batch: tp.Any,
+    ch_names: list[str],
+    has_metric_head_positions: bool,
+) -> tuple[tuple[float, ...], ...] | None:
+    """Resolve 3D head-frame metric electrode locations (in meters) for ``chs_info``.
+
+    Even when ``ChannelPositions.normalize == "min_max"`` keeps ``batch.data["channel_positions"]``
+    in ``[0, 1]`` for ``ChannelMerger``/``FourierEmb`` models, 3D spatial-coordinate
+    Braindecode models need true unnormalized head-frame metric coordinates in
+    ``ctx.chs_info[i]["loc"]``.  2D layout extractors (``n_spatial_dims == 2``)
+    carry no 3D geometry and continue returning ``None``.
+    """
+    pos0: torch.Tensor | None = None
+    if has_metric_head_positions and "channel_positions" in batch.data:
+        raw_pos = batch.data["channel_positions"]
+        if (
+            isinstance(raw_pos, torch.Tensor)
+            and raw_pos.ndim == 3
+            and raw_pos.shape[1] == len(ch_names)
+            and raw_pos.shape[2] >= 3
+        ):
+            pos0 = raw_pos[0, :, :3].detach().cpu()
+    elif (
+        isinstance(pos_extractor, ns.extractors.ChannelPositions)
+        and pos_extractor.n_spatial_dims == 3
+        and not pos_extractor.include_optodes
+        and isinstance(neuro_extractor, ns.extractors.MneRaw)
+    ):
+        try:
+            events = extract_events(batch.segments[:1], types=neuro_extractor.event_types)
+        except Exception:
+            events = []
+        if events:
+            metric_base = ns.extractors.ChannelPositions(
+                event_types=pos_extractor.event_types,
+                n_spatial_dims=3,
+                layout_or_montage_name=pos_extractor.layout_or_montage_name,
+                include_ref_eeg=False,
+                normalize=None,
+                factor=1.0,
+                coord_frame="head",
+                zero_unknown=False,
+                unknown_recordings=pos_extractor.unknown_recordings,
+            )
+            candidates = [metric_base]
+            if pos_extractor.layout_or_montage_name is None:
+                candidates.append(
+                    ns.extractors.ChannelPositions(
+                        event_types=pos_extractor.event_types,
+                        n_spatial_dims=3,
+                        layout_or_montage_name="standard_1005",
+                        include_ref_eeg=False,
+                        normalize=None,
+                        factor=1.0,
+                        coord_frame="head",
+                        zero_unknown=False,
+                        unknown_recordings=True,
+                    )
+                )
+            for cand in candidates:
+                try:
+                    built_pos = cand.build(neuro_extractor)
+                    static_pos = built_pos.get_static(events[0])
+                except Exception:
+                    continue
+                if (
+                    isinstance(dataset, ChannelSubsetDataset)
+                    and isinstance(dataset.kept, list)
+                    and static_pos.shape[0] > len(ch_names)
+                ):
+                    static_pos = static_pos[dataset.kept]
+                if (
+                    static_pos.ndim == 2
+                    and static_pos.shape[0] == len(ch_names)
+                    and static_pos.shape[1] >= 3
+                    and (static_pos[:, :3] != INVALID_POS_VALUE).any()
+                    and (static_pos[:, :3].abs().sum() > 0)
+                ):
+                    pos0 = static_pos[:, :3].detach().cpu()
+                    break
+
+    if pos0 is None:
+        return None
+    rows: list[tuple[float, ...]] = []
+    has_valid = False
+    for row in pos0.tolist():
+        if all(math.isfinite(v) and v != INVALID_POS_VALUE for v in row) and any(
+            v != 0.0 for v in row
+        ):
+            rows.append((float(row[0]), float(row[1]), float(row[2])))
+            has_valid = True
+        else:
+            rows.append((float("nan"), float("nan"), float("nan")))
+    return tuple(rows) if has_valid else None
 
 
 def build_brain_model(
@@ -657,10 +846,10 @@ def build_brain_model(
         and downstream_model_wrapper.probe_config is not None
         else n_outputs
     )
-    # Extract per-channel 3D head-frame coordinates (in meters) ONLY when
-    # ChannelPositions is unnormalized (normalize=None, factor=1.0, head frame)
-    # so coordinate-aware braindecode models never receive [0, 1] min-max
-    # rescaled coordinates in ``ctx.chs_info[i]["loc"]``.
+    # Extract per-channel 3D head-frame coordinates (in meters) for ctx.chs_info[i]["loc"].
+    # When ChannelPositions is min_max-normalized in batch.data["channel_positions"],
+    # 3D extractors still resolve unnormalized head-frame metric locations from the
+    # recording header / montage without mutating batch.data["channel_positions"].
     ch_locs: tuple[tuple[float, ...], ...] | None = None
     pos_extractor = getattr(train_loader.dataset, "extractors", {}).get(
         "channel_positions"
@@ -676,31 +865,17 @@ def build_brain_model(
         and getattr(pos_extractor, "normalize", "min_max") is None
         and getattr(pos_extractor, "factor", 1.0) == 1.0
         and getattr(pos_extractor, "coord_frame", "head") == "head"
+        and not getattr(pos_extractor, "zero_unknown", False)
     )
-    if (
-        csp_layer is None
-        and ch_names is not None
-        and has_metric_head_positions
-        and "channel_positions" in batch.data
-    ):
-        raw_pos = batch.data["channel_positions"]
-        if (
-            isinstance(raw_pos, torch.Tensor)
-            and raw_pos.ndim == 3
-            and raw_pos.shape[1] == len(ch_names)
-            and raw_pos.shape[2] >= 3
-        ):
-            pos0 = raw_pos[0, :, :3].detach().cpu()
-            rows: list[tuple[float, ...]] = []
-            has_valid = False
-            for row in pos0.tolist():
-                if all(math.isfinite(v) and v != INVALID_POS_VALUE for v in row):
-                    rows.append((float(row[0]), float(row[1]), float(row[2])))
-                    has_valid = True
-                else:
-                    rows.append((float("nan"), float("nan"), float("nan")))
-            if has_valid:
-                ch_locs = tuple(rows)
+    if csp_layer is None and ch_names is not None and pos_extractor is not None:
+        ch_locs = _extract_metric_3d_ch_locs(
+            pos_extractor=pos_extractor,
+            neuro_extractor=neuro_extractor,
+            dataset=train_loader.dataset,
+            batch=batch,
+            ch_names=ch_names,
+            has_metric_head_positions=has_metric_head_positions,
+        )
 
     ctx: BrainModelBuildContext
     if isinstance(brain_model_config, BaseFitOnceModelConfig):
@@ -737,6 +912,23 @@ def build_brain_model(
 
     # Train-fold-only calibration hooks (strictly train_loader, never val/test).
     raw_model = _unwrap_model(brain_model)
+    if (
+        resolved_n_outputs == 1
+        and loss is not None
+        and type(loss).__name__ in ("MaskedBCEWithLogitsLoss", "BCEWithLogitsLoss")
+    ):
+        raw_final = getattr(raw_model, "final_layer", None)
+        if (
+            isinstance(raw_final, torch.nn.Sequential)
+            and len(raw_final) >= 2
+            and isinstance(raw_final[-1], torch.nn.ReLU)
+        ):
+            raw_final[-1] = torch.nn.Identity()
+            LOGGER.warning(
+                "%s: replaced terminal ReLU in final_layer with Identity for 1-logit %s.",
+                type(raw_model).__name__,
+                type(loss).__name__,
+            )
     set_prototypes_fn = getattr(raw_model, "set_prototypes", None)
     if callable(set_prototypes_fn):
         X_proto, y_proto = _load_unaugmented_neuro_targets(train_loader.dataset)  # type: ignore[arg-type]
@@ -818,6 +1010,36 @@ def build_brain_model(
     LOGGER.info("Model summary:\n%s", model_summary)
     n_total_params: int = model_summary.total_params
     n_trainable_params: int = model_summary.trainable_params
+    if not isinstance(
+        brain_model_config, BaseFitOnceModelConfig
+    ) and not _has_pretrained_weights(brain_model_config, pretrained_weights_fname):
+        excluded_frozen = 0
+        if csp_layer is not None:
+            excluded_frozen += sum(
+                p.numel() for p in csp_layer.parameters() if not p.requires_grad
+            )
+        inner_wrapped = (
+            brain_model.wrapped_model
+            if hasattr(brain_model, "wrapped_model")
+            else brain_model
+        )
+        if (
+            type(inner_wrapped).__name__ == "_BraindecodeFeaturesWrapper"
+            and getattr(inner_wrapped, "extract_features", False)
+            and isinstance(getattr(raw_model, "final_layer", None), torch.nn.Module)
+        ):
+            excluded_frozen += sum(
+                p.numel()
+                for p in raw_model.final_layer.parameters()
+                if not p.requires_grad
+            )
+        n_total_check = max(0, n_total_params - excluded_frozen)
+        if n_total_check > 0 and (n_trainable_params / max(n_total_check, 1)) < 0.5:
+            raise ValueError(
+                "Refusing to train a >50% frozen randomly initialized backbone without "
+                f"pretrained weights ({n_trainable_params}/{n_total_check} trainable "
+                f"params on {type(brain_model_config).__name__})."
+            )
     if wandb_logger is not None:
         # Not experiment.config[...]: outside rank zero that attribute is a dummy
         # method, so assigning to it raises TypeError under DDP.

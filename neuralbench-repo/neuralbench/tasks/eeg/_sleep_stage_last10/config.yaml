@@ -25,6 +25,8 @@ data:
     layout_or_montage_name: standard_1020
   neuro:
     mne_cpus: 1
+    scaler: null
+    clamp: null
     scale_factor: 1.0e+6
   # 10 contiguous 30 s epochs -> label of the last epoch
   target:

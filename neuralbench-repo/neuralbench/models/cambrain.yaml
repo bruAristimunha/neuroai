@@ -6,9 +6,9 @@
 
 data:
   neuro:
-    frequency: 200.0
+    frequency: 256.0
     filter:
-      - 0.5
+      - 0.1
       - 75.0
     notch_filter:
       - 50.0
@@ -24,5 +24,8 @@ data:
 brain_model_config:
   =replace=: true
   name: CaMBRAIN
+  from_pretrained_converter: cambrain
+  from_pretrained_name: Anyon99/CaMBRAIN
+  pretrained_filename: ema_jepa_swiglu_full.safetensors
 downstream_model_wrapper:
   aggregation: mean

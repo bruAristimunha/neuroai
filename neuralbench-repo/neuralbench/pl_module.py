@@ -111,7 +111,9 @@ class BrainModule(pl.LightningModule):
         pos_scale: float = 1.0,
         mni_coord_scale: float = 1000.0,
         output_layout: tp.Literal["auto", "channel_major", "time_major"] = "auto",
-        target_alignment: tp.Literal["right_tail", "center_crop", "none"] = "right_tail",
+        target_alignment: tp.Literal[
+            "right_tail", "center_crop", "center", "none"
+        ] = "right_tail",
         ignore_first_n_steps: int = 0,
         ignore_target_value: float | None = None,
         param_regularizers: list[dict[str, tp.Any]] | None = None,
@@ -121,7 +123,23 @@ class BrainModule(pl.LightningModule):
         self._pos_scale = float(pos_scale) if pos_scale else 1.0
         self._mni_coord_scale = float(mni_coord_scale)
         self._output_layout = output_layout
-        self._target_alignment = target_alignment
+        raw_inner = _unwrap_model(model)
+        if target_alignment == "right_tail" and (
+            getattr(raw_inner, "conv_crop", 0) > 0
+            or getattr(raw_inner, "lstm_crop", 0) > 0
+        ):
+            LOGGER.info(
+                "%s uses symmetric temporal context cropping (conv_crop=%s, lstm_crop=%s); "
+                "switching target_alignment from 'right_tail' to 'center_crop'.",
+                type(raw_inner).__name__,
+                getattr(raw_inner, "conv_crop", 0),
+                getattr(raw_inner, "lstm_crop", 0),
+            )
+            self._target_alignment: tp.Literal[
+                "right_tail", "center_crop", "center", "none"
+            ] = "center_crop"
+        else:
+            self._target_alignment = target_alignment
         self._ignore_first_n_steps = int(ignore_first_n_steps)
         self._ignore_target_value = ignore_target_value
         self._param_regularizers = list(param_regularizers or [])
@@ -352,7 +370,7 @@ class BrainModule(pl.LightningModule):
                 f"target_alignment='none' requires matching lengths, got "
                 f"pred={target_len} vs target={t_len}."
             )
-        if self._target_alignment == "center_crop":
+        if self._target_alignment in ("center_crop", "center"):
             start = (t_len - target_len) // 2
             return y_true.narrow(time_dim, start, target_len)
         return y_true.narrow(time_dim, t_len - target_len, target_len)

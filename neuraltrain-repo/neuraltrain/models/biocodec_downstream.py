@@ -18,6 +18,7 @@ import torch
 from torch import nn
 
 from .base import BaseBrainModelConfig
+from .pretrained_converters import load_pretrained_with_converter
 
 
 def _make_encoder(d_model: int, n_heads: int, n_layers: int, dropout: float) -> nn.Module:
@@ -58,6 +59,9 @@ class BioCodecDownstreamModel(nn.Module):
             for param in self.codec.parameters():
                 param.requires_grad = False
             self.codec.eval()
+        else:
+            for param in self.codec.parameters():
+                param.requires_grad = True
         self.input_proj = (
             nn.Identity() if code_dim == d_model else nn.Linear(code_dim, d_model)
         )
@@ -114,6 +118,7 @@ class BioCodecDownstream(BaseBrainModelConfig):
     from_pretrained_name: str | None = None
     from_pretrained_revision: str | None = None
     pretrained_filename: str | None = None
+    from_pretrained_converter: str | None = None
     pretrained_checkpoint: str | None = None
 
     def build(
@@ -128,12 +133,27 @@ class BioCodecDownstream(BaseBrainModelConfig):
         codec_cls = getattr(bd_models, "BioCodec", None)
         if codec_cls is None:
             raise ImportError("braindecode.models.BioCodec is not installed.")
-        if self.from_pretrained_name is None and (
-            self.from_pretrained_revision is not None
-            or self.pretrained_filename is not None
+        if (
+            self.freeze_codec
+            and self.from_pretrained_name is None
+            and self.pretrained_checkpoint is None
+            and self.from_pretrained_converter is None
         ):
             raise ValueError(
-                "from_pretrained_revision and pretrained_filename require from_pretrained_name."
+                "BioCodecDownstream(freeze_codec=True) requires pretrained weights "
+                "(set from_pretrained_name, pretrained_checkpoint, or from_pretrained_converter)."
+            )
+        if (
+            self.from_pretrained_name is None
+            and self.from_pretrained_converter is None
+            and (
+                self.from_pretrained_revision is not None
+                or self.pretrained_filename is not None
+            )
+        ):
+            raise ValueError(
+                "from_pretrained_revision and pretrained_filename require "
+                "from_pretrained_name or from_pretrained_converter."
             )
 
         params = inspect.signature(codec_cls.__init__).parameters
@@ -147,26 +167,42 @@ class BioCodecDownstream(BaseBrainModelConfig):
             for k, v in candidates.items()
             if k in params and k not in self.codec_kwargs
         }
-        if self.from_pretrained_name is not None:
+        source = self.from_pretrained_name or self.pretrained_checkpoint
+        is_raw_ckpt = source is not None and (
+            self.pretrained_checkpoint is not None
+            or str(source).startswith(("http://", "https://"))
+            or Path(str(source)).suffix in {".pt", ".pth", ".ckpt", ".bin"}
+            or (
+                Path(str(source)).is_file()
+                and Path(str(source)).suffix == ".safetensors"
+                and not (Path(str(source)).parent / "config.json").is_file()
+            )
+        )
+        converter = self.from_pretrained_converter or (
+            "biocodec" if is_raw_ckpt else None
+        )
+        if converter is not None:
+            codec = codec_cls(**init_kwargs)
+            load_pretrained_with_converter(
+                codec,
+                converter,
+                repo_or_path=source,
+                filename=self.pretrained_filename,
+                revision=self.from_pretrained_revision,
+            )
+        elif self.from_pretrained_name is not None:
+            repo_or_dir = self.from_pretrained_name
+            p = Path(repo_or_dir)
+            if p.is_file() and (p.parent / "config.json").is_file():
+                repo_or_dir = str(p.parent)
+                init_kwargs.setdefault("filename", p.name)
             if self.from_pretrained_revision is not None:
                 init_kwargs["revision"] = self.from_pretrained_revision
             if self.pretrained_filename is not None:
                 init_kwargs["filename"] = self.pretrained_filename
-            codec = codec_cls.from_pretrained(self.from_pretrained_name, **init_kwargs)
+            codec = codec_cls.from_pretrained(repo_or_dir, **init_kwargs)
         else:
             codec = codec_cls(**init_kwargs)
-            if self.pretrained_checkpoint is not None:
-                ckpt = torch.load(
-                    Path(self.pretrained_checkpoint),
-                    map_location="cpu",
-                    weights_only=True,
-                )
-                sd = (
-                    ckpt.get("state_dict", ckpt.get("model", ckpt))
-                    if isinstance(ckpt, dict)
-                    else ckpt
-                )
-                codec.load_state_dict(sd, strict=False)
 
         quantizer = getattr(codec, "quantizer", None)
         code_dim = int(
