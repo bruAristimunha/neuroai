@@ -153,8 +153,14 @@ class Schalk2004Bci2000(study.Study):
             / f"{timeline['subject']}{timeline['run']}.edf"
         )
 
+    def _read_edf(self, path: Path) -> mne.io.Raw:
+        try:
+            return mne.io.read_raw_edf(path)
+        except Exception:
+            return mne.io.read_raw_edf(path, encoding="latin1")
+
     def _load_raw(self, timeline: dict[str, tp.Any]) -> mne.io.RawArray:
-        raw = mne.io.read_raw_edf(self._get_eeg_filename(timeline))
+        raw = self._read_edf(self._get_eeg_filename(timeline))
         replacements = {
             ".": "",
             "Af": "AF",
@@ -187,7 +193,7 @@ class Schalk2004Bci2000(study.Study):
         return raw
 
     def _get_event_annotations(self, timeline: dict[str, tp.Any]) -> pd.DataFrame:
-        eeg = mne.io.read_raw_edf(self._get_eeg_filename(timeline))
+        eeg = self._read_edf(self._get_eeg_filename(timeline))
         motor_df = pd.DataFrame(
             columns=[
                 "type",
