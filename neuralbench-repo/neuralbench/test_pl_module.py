@@ -252,3 +252,27 @@ def test_brain_module_bce_with_logits_casts_long_targets_and_clamps(monkeypatch)
         torch.tensor([[1.0, 0.0, 1.0], [0.0, 1.0, 0.0]]),
     )
     torch.testing.assert_close(loss, expected)
+
+
+def test_brain_module_squeezes_subject_index_to_1d():
+    class _SubjectIndexModel(nn.Module):
+        def forward(self, x: torch.Tensor, subject_index: torch.Tensor) -> torch.Tensor:
+            assert subject_index.ndim == 1
+            return x.mean(dim=-1) + subject_index.unsqueeze(-1).to(x.dtype)
+
+    batch = Batch(
+        segments=_make_segments()[[0, 0]],
+        data={
+            "neuro": torch.ones(2, 2, 4),
+            "target": torch.zeros(2, 2),
+            "subject_id": torch.tensor([[3], [5]], dtype=torch.long),
+        },
+    )
+    module = BrainModule(
+        model=_SubjectIndexModel(),
+        loss=nn.MSELoss(),
+        metrics={},
+        lightning_optimizer_config=None,
+    )
+    out = module.model_forward(batch)
+    torch.testing.assert_close(out, torch.tensor([[4.0, 4.0], [6.0, 6.0]]))
