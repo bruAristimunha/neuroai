@@ -345,18 +345,23 @@ def _fit_mean_std_buffers(
                     reduce_dims = tuple(
                         i for i in range(feats.ndim) if i == 0 or target_shape[i] == 1
                     )
-                elif len(target_shape) == 1:
-                    keep = next(
-                        (
-                            i
-                            for i in range(1, feats.ndim)
-                            if feats.shape[i] == target_shape[0]
-                        ),
-                        None,
-                    )
-                    reduce_dims = tuple(i for i in range(feats.ndim) if i != keep)
                 else:
-                    reduce_dims = (0,)
+                    non_one = [d for d in target_shape if d != 1]
+                    if len(non_one) == 1:
+                        keep = next(
+                            (
+                                i
+                                for i in range(1, feats.ndim)
+                                if feats.shape[i] == non_one[0]
+                            ),
+                            None,
+                        )
+                        if keep is not None:
+                            reduce_dims = tuple(
+                                i for i in range(feats.ndim) if i != keep
+                            )
+                    if reduce_dims is None:
+                        reduce_dims = (0,)
             batch_sum = feats.sum(
                 dim=reduce_dims, keepdim=len(target_shape) == feats.ndim
             )
