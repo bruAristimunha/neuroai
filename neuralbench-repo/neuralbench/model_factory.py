@@ -101,7 +101,10 @@ def build_dummy_batch(
     if "subject_ids" in params:
         dummy_batch["subject_ids"] = batch.data["subject_id"][:1].to("cpu")
     if "subject_index" in params and "subject_id" in batch.data:
-        dummy_batch["subject_index"] = batch.data["subject_id"][:1].to("cpu")
+        subject_id = batch.data["subject_id"][:1].to("cpu")
+        if subject_id.ndim == 2 and subject_id.shape[-1] == 1:
+            subject_id = subject_id.squeeze(-1)
+        dummy_batch["subject_index"] = subject_id
     if "session_ids" in params and "session_id" in batch.data:
         dummy_batch["session_ids"] = batch.data["session_id"][:1].to("cpu")
     if "task_ids" in params and "task_ids" in batch.data:
